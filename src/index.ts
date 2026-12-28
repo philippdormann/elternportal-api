@@ -82,9 +82,27 @@ type FetchResponse<T = any> = {
   status: number;
   headers: Headers;
 };
+class SessionExpiredError extends Error {
+  constructor() {
+    super("Session expired");
+  }
+}
+
+function hasClass(element: HTMLElement, className: string): boolean {
+  return (element.getAttribute("class") ?? "")
+    .split(/\s+/)
+    .filter(Boolean)
+    .includes(className);
+}
+
+function normalizeWhitespace(value: string): string {
+  return value.replace(/\s+/g, " ").trim();
+}
+
 class FetchClient {
   jar: CookieJar;
   maxRedirects = 5;
+  timeoutMs = 30_000;
 
   constructor(jar: CookieJar) {
     this.jar = jar;
@@ -96,75 +114,121 @@ class FetchClient {
       url.searchParams.set(key, String(value));
     }
 
-    const baseHeaders = new Headers(options.headers);
-    let method = (options.method ?? "GET").toUpperCase();
+    const baseHeaders = new Headers({
+      "User-Agent":
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Accept-Language": "de-DE,de;q=0.9",
+    });
+    for (const [key, value] of Object.entries(options.headers ?? {})) {
+      baseHeaders.set(key, value);
+    }
+
+    const initialMethod = (options.method ?? "GET").toUpperCase();
+    if (initialMethod !== "GET" && initialMethod !== "HEAD") {
+      if (!baseHeaders.has("origin")) {
+        baseHeaders.set("Origin", url.origin);
+      }
+      if (!baseHeaders.has("referer")) {
+        baseHeaders.set("Referer", `${url.origin}/`);
+      }
+    }
+
+    let method = initialMethod;
     let body = this.serializeBody(options.data, options.headers);
     let currentUrl = url.toString();
 
-    for (let redirects = 0; ; redirects++) {
-      if (redirects > this.maxRedirects) {
-        throw new Error(`Too many redirects (${this.maxRedirects})`);
-      }
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
 
-      const headers = new Headers(baseHeaders);
-      const cookie = this.jar.getCookieStringSync(currentUrl);
-      if (cookie) {
-        headers.set("cookie", cookie);
-      }
+    try {
+      for (let redirects = 0; ; redirects++) {
+        if (redirects > this.maxRedirects) {
+          throw new Error(`Too many redirects (${this.maxRedirects})`);
+        }
 
-      const response = await fetch(currentUrl, {
-        method,
-        headers,
-        body,
-        redirect: "manual",
-      });
+        const headers = new Headers(baseHeaders);
+        const cookie = this.jar.getCookieStringSync(currentUrl);
+        if (cookie) {
+          headers.set("cookie", cookie);
+        }
 
-      this.saveCookies(response, currentUrl);
+        let response: Response;
+        try {
+          response = await fetch(currentUrl, {
+            method,
+            headers,
+            body,
+            redirect: "manual",
+            signal: controller.signal,
+          });
+        } catch (error) {
+          if (controller.signal.aborted) {
+            throw new Error(
+              `Request timed out after ${this.timeoutMs}ms for ${method} ${currentUrl}`
+            );
+          }
+          throw error;
+        }
 
-      if (this.isRedirect(response.status)) {
-        const location = response.headers.get("location");
-        if (location) {
+        this.saveCookies(response, currentUrl);
+
+        if (this.isRedirect(response.status)) {
+          const location = response.headers.get("location");
+          if (location) {
+            if (response.body) {
+              await response.body.cancel().catch(() => {});
+            }
+            if (
+              response.status === 303 ||
+              ((response.status === 301 || response.status === 302) &&
+                method === "POST")
+            ) {
+              method = "GET";
+              body = undefined;
+              baseHeaders.delete("content-type");
+              baseHeaders.delete("content-length");
+            }
+            currentUrl = new URL(location, currentUrl).toString();
+            continue;
+          }
+        }
+
+        if (!response.ok) {
           if (response.body) {
             await response.body.cancel().catch(() => {});
           }
-          if (
-            response.status === 303 ||
-            ((response.status === 301 || response.status === 302) && method === "POST")
-          ) {
-            method = "GET";
-            body = undefined;
-            baseHeaders.delete("content-type");
-            baseHeaders.delete("content-length");
-          }
-          currentUrl = new URL(location, currentUrl).toString();
-          continue;
+          throw new Error(
+            `Request failed with status ${response.status} for ${method} ${currentUrl}`
+          );
         }
-      }
 
-      if (!response.ok) {
-        if (response.body) {
-          await response.body.cancel().catch(() => {});
+        if (options.responseType === "arraybuffer") {
+          const data = await response.arrayBuffer();
+          return { data: data as T, status: response.status, headers: response.headers };
         }
-        throw new Error(
-          `Request failed with status ${response.status} for ${method} ${currentUrl}`
-        );
-      }
 
-      if (options.responseType === "arraybuffer") {
-        const data = await response.arrayBuffer();
-        return { data: data as T, status: response.status, headers: response.headers };
-      }
-
-      const text = await response.text();
-      let data: any = text;
-      if (text !== "") {
+        const bytes = await response.arrayBuffer();
+        const contentType = response.headers.get("content-type") ?? "";
+        const charsetMatch = /charset\s*=\s*"?([^";]+)"?/i.exec(contentType);
+        let text: string;
         try {
-          data = JSON.parse(text);
+          text = new TextDecoder(charsetMatch?.[1]?.trim() || "utf-8").decode(bytes);
         } catch {
-          // Plain text response, keep the text.
+          text = new TextDecoder("utf-8").decode(bytes);
         }
+
+        let data: any = text;
+        if (text !== "") {
+          try {
+            data = JSON.parse(text);
+          } catch {
+            // Plain text or HTML response, keep the text.
+          }
+        }
+        return { data, status: response.status, headers: response.headers };
       }
-      return { data, status: response.status, headers: response.headers };
+    } finally {
+      clearTimeout(timeout);
     }
   }
 
@@ -235,6 +299,9 @@ class ElternPortalApiClient {
   password: string = "";
   kidId: number = 0;
   csrf: string = "";
+  private loggedIn = false;
+  private queue: Promise<void> = Promise.resolve();
+
   constructor(config: ElternPortalApiClientConfig) {
     this.short = config.short;
     this.username = config.username;
@@ -244,22 +311,52 @@ class ElternPortalApiClient {
     this.jar = new CookieJar();
     this.client = new FetchClient(this.jar);
   }
-  async init() {
-    const { data } = await this.client.request({
-      method: "GET",
-      url: `https://${this.short}.eltern-portal.org/`,
-    });
-    const root = parse(data);
-    this.csrf =
-      root.querySelector(`[name='csrf']`)?.getAttribute("value") ?? "";
 
-    await this.setKid(this.kidId);
+  private get rootUrl(): string {
+    return `https://${this.short}.eltern-portal.org`;
   }
 
-  async setKid(kidId: number) {
-    await this.client.request({
+  private get loginUrl(): string {
+    return `${this.rootUrl}/includes/project/auth/login.php`;
+  }
+
+  private async runExclusive<T>(task: () => Promise<T>): Promise<T> {
+    const previous = this.queue;
+    let release!: () => void;
+    this.queue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      return await task();
+    } finally {
+      release();
+    }
+  }
+
+  private isLoginPage(data: unknown): boolean {
+    if (typeof data === "string") {
+      return data.includes("form-signin");
+    }
+    return false;
+  }
+
+  private async login(): Promise<void> {
+    this.loggedIn = false;
+    this.jar = new CookieJar();
+    this.client.jar = this.jar;
+
+    const home = await this.client.get<string>(`${this.rootUrl}/`);
+    const root = parse(String(home.data));
+    const csrf = root.querySelector("[name='csrf']")?.getAttribute("value");
+    if (!csrf) {
+      throw new Error("Login page: CSRF token missing");
+    }
+    this.csrf = csrf;
+
+    const login = await this.client.request({
       method: "POST",
-      url: `https://${this.short}.eltern-portal.org/includes/project/auth/login.php`,
+      url: this.loginUrl,
       headers: {
         "Content-Type": "application/x-www-form-urlencoded",
       },
@@ -271,49 +368,373 @@ class ElternPortalApiClient {
       },
     });
 
-    const response = await this.client.request({
-      method: "POST",
-      url: `https://${this.short}.eltern-portal.org/api/set_child.php?id=${kidId}`,
-    });
+    if (this.isLoginPage(login.data)) {
+      throw new Error("Login failed, check credentials");
+    }
 
-    if (response.data === 1) {
-      // console.log("Kid set to:", kidId);
-    } else {
-      // console.log("Failed to set kid to:", kidId);
+    this.loggedIn = true;
+    if (this.kidId) {
+      await this.applyChild(this.kidId);
     }
   }
+
+  private async ensureLoggedIn(): Promise<void> {
+    if (!this.loggedIn) {
+      await this.login();
+    }
+  }
+
+  private async applyChild(kidId: number): Promise<void> {
+    if (!kidId) return;
+    const response = await this.client.request({
+      method: "POST",
+      url: `${this.rootUrl}/api/set_child.php?id=${encodeURIComponent(String(kidId))}`,
+    });
+    if (this.isLoginPage(response.data)) {
+      throw new SessionExpiredError();
+    }
+    if (Number(response.data) !== 1) {
+      throw new Error(`Failed to set kid to ${kidId}`);
+    }
+  }
+
+  private async authedRequest<T = any>(
+    options: RequestOptions
+  ): Promise<FetchResponse<T>> {
+    await this.ensureLoggedIn();
+    let response = await this.client.request<T>(options);
+    if (this.isLoginPage(response.data)) {
+      await this.login();
+      response = await this.client.request<T>(options);
+      if (this.isLoginPage(response.data)) {
+        throw new Error(`${options.url}: session invalid after re-login`);
+      }
+    }
+    return response;
+  }
+
+  private async getPage(path: string): Promise<unknown> {
+    const response = await this.authedRequest({
+      method: "GET",
+      url: `${this.rootUrl}${path}`,
+    });
+    return response.data;
+  }
+
+  private parseContentPage(data: unknown, path: string): HTMLElement {
+    const root = parse(String(data));
+    const content = root.querySelector("#asam_content");
+    if (!content) {
+      throw new Error(`${path}: #asam_content missing, portal layout changed?`);
+    }
+    if (
+      content.querySelectorAll("*").length === 0 &&
+      content.textContent.trim() === ""
+    ) {
+      throw new Error(`${path}: page empty, module disabled at this school`);
+    }
+    return root;
+  }
+
+  private async fetchHtmlPage(path: string): Promise<HTMLElement> {
+    const data = await this.getPage(path);
+    return this.parseContentPage(data, path);
+  }
+
+  private async fetchDocument(path: string): Promise<HTMLElement> {
+    const data = await this.getPage(path);
+    return parse(String(data));
+  }
+
+  async init() {
+    await this.runExclusive(async () => {
+      await this.login();
+    });
+  }
+
+  async setKid(kidId: number) {
+    await this.runExclusive(async () => {
+      this.kidId = kidId;
+      if (!this.loggedIn) {
+        await this.login();
+        return;
+      }
+      try {
+        await this.applyChild(kidId);
+      } catch (error) {
+        if (error instanceof SessionExpiredError) {
+          await this.login();
+          return;
+        }
+        throw error;
+      }
+    });
+  }
+
   /** list all kids in account */
   async getKids(): Promise<Kid[]> {
-    const { data } = await this.client.get(
-      `https://${this.short}.eltern-portal.org/start`
-    );
-    const root = parse(data);
-    const kids: Kid[] = [];
+    return this.runExclusive(async () => {
+      const data = await this.getPage("/start");
+      const root = parse(String(data));
+      const kids: Kid[] = [];
+      let options = root.querySelectorAll("select.form-control option");
+      if (options.length === 0) {
+        options = root.querySelectorAll(".pupil-selector option");
+      }
 
-    root.querySelectorAll("select.form-control option").forEach((element) => {
-      const id = parseInt(element.getAttribute("value") || "0");
-      const accountRow = element.textContent.trim();
-      const firstName = accountRow.split(" ")[0];
-      const lastName = accountRow.split(" ")[1];
-      const className = accountRow
-        .split(" ")[2]
-        .replace("(", "")
-        .replace(")", "");
+      options.forEach((element) => {
+        const id = parseInt(element.getAttribute("value") || "0");
+        const accountRow = normalizeWhitespace(element.textContent);
+        const match = /^(.*?)\s*\(([^)]*)\)$/.exec(accountRow);
+        const name = match ? match[1]!.trim() : accountRow;
+        const parts = name.split(" ").filter(Boolean);
+        const firstName = parts[0] ?? "";
+        const lastName = parts.slice(1).join(" ");
+        const className = match ? match[2]!.trim() : "";
 
-      kids.push({ id, firstName, lastName, className });
+        kids.push({ id, firstName, lastName, className });
+      });
+
+      return kids;
     });
-
-    return kids;
   }
 
   /** get array of blackboard items */
-  async getSchwarzesBrett(
-    includeArchived = false
-  ): Promise<SchwarzesBrettBox[]> {
-    const { data } = await this.client.get(
-      `https://${this.short}.eltern-portal.org/aktuelles/schwarzes_brett`
-    );
-    const root = parse(data);
+  
+
+  
+
+  /** get school infos as key value json array */
+  async getSchoolInfos(): Promise<SchoolInfo[]> {
+    return this.runExclusive(async () => {
+      const root = await this.fetchHtmlPage("/service/schulinformationen");
+      root.querySelectorAll("table").forEach((el) => el.remove());
+      root.querySelectorAll(".hidden-lg").forEach((el) => el.remove());
+      const infos = root.querySelector("#asam_content")?.innerHTML ?? "";
+      const schoolInfos = parse(infos)
+        .querySelectorAll(".row")
+        .map((ele) => {
+          return {
+            key: ele
+              .querySelectorAll(".col-md-4")
+              .map((el) => el.textContent)
+              .join(""),
+            value: ele.querySelector(".col-md-6")?.innerHTML ?? "",
+          };
+        });
+      return schoolInfos;
+    });
+  }
+
+  /** get termine of entire school */
+  async getTermine(from = 0, to = 0): Promise<Termin[]> {
+    return this.runExclusive(async () => {
+      const [param__from, param__to, utc_offset] = this.getFromAndToParams(
+        from,
+        to
+      );
+      const response = await this.authedRequest({
+        method: "GET",
+        url: `${this.rootUrl}/api/ws_get_termine.php`,
+        params: { from: param__from, to: param__to, utc_offset },
+      });
+      const data = response.data;
+      if (data && data.success === 1 && Array.isArray(data.result)) {
+        data.result = data.result.map((t: any) => {
+          t.title = t.title.replaceAll("<br />", "<br>").replaceAll("<br>", "\n");
+          t.title_short = t.title_short
+            .replaceAll("<br />", "<br>")
+            .replaceAll("<br>", "\n");
+          t.startDate = new Date(parseInt(t.start));
+          t.endDate = new Date(parseInt(t.end));
+          t.bo_end = parseInt(t.bo_end);
+          t.id = parseInt(t.id.replace("id_", ""));
+          return t;
+        });
+        data.result = data.result.filter((t: any) => t.start >= param__from);
+        data.result = data.result.filter((t: any) => t.end <= param__to);
+        return data.result;
+      }
+      return [];
+    });
+  }
+
+  /** get school events of the whole school */
+  
+
+  
+
+  private getFromAndToParams(from = 0, to = 0): [number, number, number] {
+    const now = Date.now();
+    const utc_offset = new Date().getTimezoneOffset();
+    let param__from = from;
+    if (param__from === 0) {
+      param__from = now;
+    }
+    let param__to = to;
+    if (param__to === 0) {
+      param__to = now + 1000 * 60 * 60 * 24 * 90;
+    }
+    //
+    if (`${from}`.length !== 13) {
+      param__from = parseInt(`${param__from}`.padEnd(13, "0"));
+    }
+    if (`${to}`.length !== 13) {
+      param__to = parseInt(`${param__to}`.padEnd(13, "0"));
+    }
+
+    return [param__from, param__to, utc_offset];
+  }
+
+  /** get timetable of currently selected kid */
+  async getStundenplan(): Promise<any> {
+    return this.runExclusive(async () => {
+      const root = await this.fetchHtmlPage("/service/stundenplan");
+      const tmp = root.querySelectorAll("#asam_content > div > table > tbody tr td");
+      // @ts-ignore
+      let rows = [];
+      let std = 0;
+      tmp.forEach((element) => {
+        // replace <br> with \n to catch all versions
+        element.querySelectorAll("br").forEach((br) => br.replaceWith("\n"));
+        const values = element.textContent.split("\n");
+
+        if (element.getAttribute("width") == "15%") {
+          const value = parseInt(values[0]);
+          std = value;
+          const detail = (values[1] || "").replaceAll(".", ":");
+          rows.push({ type: "info", value, detail, std });
+        } else {
+          const value = values[0] || "";
+          const detail = values[1] || "";
+          rows.push({ type: "class", value, detail, std });
+        }
+      });
+      // @ts-ignore
+      rows = rows.filter((r) => r.std !== null);
+      // @ts-ignore
+      return rows;
+    });
+  }
+
+  /** get substitutions */
+  
+
+  /** get lost and found items */
+  async getFundsachen(): Promise<string[]> {
+    return this.runExclusive(async () => {
+      const root = await this.fetchHtmlPage("/suche/fundsachen");
+      root.querySelectorAll("table").forEach((el) => el.remove());
+      root.querySelectorAll(".hidden-lg").forEach((el) => el.remove());
+      const fundsachenhtml = (root.querySelector("#asam_content")?.innerHTML ?? "").replaceAll(
+        `\n`,
+        "<br>"
+      );
+      const fundsachen = parse(fundsachenhtml)
+        .querySelectorAll(".row")
+        .map((ele) => {
+          return ele
+            .querySelectorAll(".caption")
+            .map((el) => el.textContent)
+            .join("");
+        })
+        .filter((f) => f.trim());
+      return fundsachen;
+    });
+  }
+
+  /** get parents letters */
+  
+
+  
+
+  /** confirm the receipt of a parent letter and return its new state */
+  
+
+  /** list teacher message threads */
+  
+
+  
+
+  
+
+  /** list teachers for new messages */
+  
+
+  
+
+  
+
+  /** get one teacher message thread, optionally with file buffers and PDF text */
+  
+
+  
+
+  
+
+  
+
+  
+
+  
+
+  /** reply in an existing teacher message thread */
+  
+
+  /** start a new teacher message thread */
+  
+
+  /** send a contact request to the class teacher */
+  
+
+  
+
+  
+
+  
+
+  
+
+  private getIdFromTitle(title: string): number {
+    let hash = 5381;
+    for (let i = 0; i < title.length; i++) {
+      hash = (hash * 33) ^ title.charCodeAt(i);
+    }
+    return hash >>> 0;
+  }
+
+  toDate(dateString: string): Date {
+    const [day, month, year] = dateString.split(".").map(Number);
+    return new Date(year, month - 1, day);
+  }
+
+  // timestamp to date
+  timestampToDate(timestamp: number): Date {
+    return new Date(timestamp);
+  }
+
+  private textFromHtml(html: string): string {
+    const withBreaks = html
+      .replace(/<br\s*\/?>/gi, "\n")
+      .replace(/<\/(p|div|li|tr|h[1-6])>/gi, "\n");
+    return parse(withBreaks)
+      .textContent.replace(/\r\n?/g, "\n")
+      .split("\n")
+      .map((line) => line.replace(/[ \t]+/g, " ").trim())
+      .filter((line) => line.length > 0)
+      .join("\n");
+  }
+
+  private htmlToPlainText(html: string): string {
+    return parse(html).textContent || "";
+  }
+
+  async getSchwarzesBrett(includeArchived = false): Promise<SchwarzesBrettBox[]> {
+    return this.runExclusive(() => this.fetchSchwarzesBrett(includeArchived));
+  }
+
+  private async fetchSchwarzesBrett(includeArchived: boolean): Promise<SchwarzesBrettBox[]> {
+    const root = await this.fetchHtmlPage("/aktuelles/schwarzes_brett");
     const posts: SchwarzesBrettBox[] = [];
 
     root.querySelectorAll(".container .grid-item").forEach((element) => {
@@ -388,238 +809,110 @@ class ElternPortalApiClient {
     }
 
     return posts;
-  }
-  /** get school infos as key value json array */
-  async getSchoolInfos(): Promise<SchoolInfo[]> {
-    const { data } = await this.client.get(
-      `https://${this.short}.eltern-portal.org/service/schulinformationen`
-    );
-    const root = parse(data);
-    root.querySelectorAll("table").forEach((el) => el.remove());
-    root.querySelectorAll(".hidden-lg").forEach((el) => el.remove());
-    const infos = root.querySelector("#asam_content")?.innerHTML ?? "";
-    const schoolInfos = parse(infos)
-      .querySelectorAll(".row")
-      .map((ele) => {
-        return {
-          key: ele
-            .querySelectorAll(".col-md-4")
-            .map((el) => el.textContent)
-            .join(""),
-          value: ele.querySelector(".col-md-6")?.innerHTML ?? "",
-        };
-      });
-    return schoolInfos;
-  }
-
-  /** get termine of entire school */
-  async getTermine(from = 0, to = 0): Promise<Termin[]> {
-    const [param__from, param__to, utc_offset] = this.getFromAndToParams(
-      from,
-      to
-    );
-    const { data } = await this.client.request({
-      method: "GET",
-      url: `https://${this.short}.eltern-portal.org/api/ws_get_termine.php`,
-      params: { from: param__from, to: param__to, utc_offset },
-    });
-    if (data.success === 1) {
-      data.result = data.result.map((t: any) => {
-        t.title = t.title.replaceAll("<br />", "<br>").replaceAll("<br>", "\n");
-        t.title_short = t.title_short
-          .replaceAll("<br />", "<br>")
-          .replaceAll("<br>", "\n");
-        t.startDate = new Date(parseInt(t.start));
-        t.endDate = new Date(parseInt(t.end));
-        t.bo_end = parseInt(t.bo_end);
-        t.id = parseInt(t.id.replace("id_", ""));
-        return t;
-      });
-      data.result = data.result.filter((t: any) => t.start >= param__from);
-      data.result = data.result.filter((t: any) => t.end <= param__to);
-      return data.result;
-    }
-    return [];
+  
   }
 
   async getSchulaufgabenplan(): Promise<Schulaufgabe[]> {
-    const { data } = await this.client.request({
-      method: "GET",
-      url: `https://${this.short}.eltern-portal.org/service/termine/liste/schulaufgaben#10`,
+    return this.runExclusive(async () => {
+      const root = await this.fetchHtmlPage("/service/termine/liste/schulaufgaben");
+        const schulaufgaben: Schulaufgabe[] = [];
+    
+        root.querySelectorAll(".container #asam_content .row .no_padding_md .table2 tbody tr").forEach(
+          (element) => {
+            const cells = element.querySelectorAll("td");
+            const datum = cells[0]?.textContent.trim() ?? "";
+            const titel = cells[2]?.textContent.trim() ?? "";
+    
+            if (titel && datum) {
+              const schaulaufgabe: Schulaufgabe = {
+                id: this.getIdFromTitle(titel),
+                title: titel,
+                date: this.toDate(datum),
+              };
+              schulaufgaben.push(schaulaufgabe);
+            }
+          }
+        );
+        return schulaufgaben;
+      
     });
-    const root = parse(data);
-    const schulaufgaben: Schulaufgabe[] = [];
-
-    root.querySelectorAll(".container #asam_content .row .no_padding_md .table2 tbody tr").forEach(
-      (element) => {
-        const cells = element.querySelectorAll("td");
-        const datum = cells[0]?.textContent.trim() ?? "";
-        const titel = cells[2]?.textContent.trim() ?? "";
-
-        if (titel && datum) {
-          const schaulaufgabe: Schulaufgabe = {
-            id: this.getIdFromTitle(titel),
-            title: titel,
-            date: this.toDate(datum),
-          };
-          schulaufgaben.push(schaulaufgabe);
-        }
-      }
-    );
-    return schulaufgaben;
   }
 
-  private getFromAndToParams(from = 0, to = 0): [number, number, number] {
-    const now = Date.now();
-    const utc_offset = new Date().getTimezoneOffset();
-    let param__from = from;
-    if (param__from === 0) {
-      param__from = now;
-    }
-    let param__to = to;
-    if (param__to === 0) {
-      param__to = now + 1000 * 60 * 60 * 24 * 90;
-    }
-    //
-    if (`${from}`.length !== 13) {
-      param__from = parseInt(`${param__from}`.padEnd(13, "0"));
-    }
-    if (`${to}`.length !== 13) {
-      param__to = parseInt(`${param__to}`.padEnd(13, "0"));
-    }
-
-    return [param__from, param__to, utc_offset];
-  }
-  /** get timetable of currently selected kid */
-  async getStundenplan(): Promise<any> {
-    const { data } = await this.client.get(
-      `https://${this.short}.eltern-portal.org/service/stundenplan`
-    );
-    const root = parse(data);
-    const tmp = root.querySelectorAll("#asam_content > div > table > tbody tr td");
-    // @ts-ignore
-    let rows = [];
-    let std = 0;
-    tmp.forEach((element) => {
-      // replace <br> with \n to catch all versions 
-      element.querySelectorAll("br").forEach((br) => br.replaceWith("\n"));
-      const values = element.textContent.split("\n");
-
-      if (element.getAttribute("width") == "15%") {
-        const value = parseInt(values[0]);
-        std = value
-        const detail = (values[1] || "").replaceAll(".", ":");
-          rows.push({ type: "info", value, detail, std });
-        } else {
-        const value = (values[0] || "");
-        const detail = (values[1] || "");
-          rows.push({ type: "class", value, detail, std });
-        }
-    });
-    // @ts-ignore
-    rows = rows.filter((r) => r.std !== null);
-    // @ts-ignore
-    return rows;
-  }
-  /** get substitutions */
   async getVertretungsplan(): Promise<VertretungsPlan> {
-    const { data } = await this.client.request({
-      method: "GET",
-      url: `https://${this.short}.eltern-portal.org/service/vertretungsplan`,
-    });
-    const root = parse(data);
-
-    const lastUpdate = root.querySelectorAll('div.main_center div:contains("Stand:")')
-      .map((el) => el.textContent)
-      .join("");
-    const dateTimeMatch = lastUpdate.match(/Stand:\s(\d{2}\.\d{2}\.\d{4})\s(\d{2}:\d{2}:\d{2})/);
-    let jsDate : Date|undefined = undefined;
-    if (dateTimeMatch) {
-      const [_, datePart, timePart] = dateTimeMatch;
-
-      // Convert to a JavaScript Date object
-      const [day, month, year] = datePart.split('.').map(Number);
-      const [hours, minutes, seconds] = timePart.split(':').map(Number);
-      jsDate = new Date(year, month - 1, day, hours, minutes, seconds);
-    }
-
-
-    const vertretungsplan: VertretungsPlan = {
-      lastUpdate: jsDate,
-      substitutions: []
-    };
-
-    root.querySelectorAll('div.main_center div.list.bold:contains("KW")').forEach((element) => {
-      const datestring = element.textContent;
-
-      const match = datestring.match(/(\d{2})\.(\d{2})\.(\d{4})/);
-      if (!match || match.length != 4) {
-        return;
-      }
-      const substitutionDate = new Date(+match[3], +match[2] - 1, +match[1]);
-
-      // find matching table
-      const table = element.nextElementSibling;
-      if (!table || !table.matches("table")) {
-          return;
-      }
-
-      // row might contain note about 'Keine Vertretungen'
-      if (table.querySelector('tr:nth-child(2) td[align=center]:contains(Keine Vertretungen)')) {
-          return;
-      }
-
-      table.querySelectorAll('tr:not(.vp_plan_head)').forEach((row) => {
-        const span = row.querySelector("td:nth-child(4) span");
-        const spanText = span?.textContent.trim() ?? "";
-        span?.remove();
-        vertretungsplan.substitutions.push({
-          date: substitutionDate,
-          period: Number.parseInt(
-            row.querySelector("td:nth-child(1)")?.textContent ?? ""
-          ),
-          originalTeacher:
-            row.querySelector("td:nth-child(2)")?.textContent ?? "",
-          substituteTeacher:
-            row.querySelector("td:nth-child(3)")?.textContent ?? "",
-          substituteClass: spanText,
-          originalClass: spanText,
-          room: row.querySelector("td:nth-child(5)")?.textContent ?? "",
-          note: row.querySelector("td:nth-child(6)")?.textContent ?? ""
-        });
-      });
-    });
-    return vertretungsplan;
-  }  
-  /** get lost and found items */
-  async getFundsachen(): Promise<string[]> {
-    const { data } = await this.client.get(
-      `https://${this.short}.eltern-portal.org/suche/fundsachen`
-    );
-    const root = parse(data);
-    root.querySelectorAll("table").forEach((el) => el.remove());
-    root.querySelectorAll(".hidden-lg").forEach((el) => el.remove());
-    let fundsachenhtml = (root.querySelector("#asam_content")?.innerHTML ?? "").replaceAll(
-      `\n`,
-      "<br>"
-    );
-    const fundsachen = parse(fundsachenhtml)
-      .querySelectorAll(".row")
-      .map((ele) => {
-        return ele
-          .querySelectorAll(".caption")
+    return this.runExclusive(async () => {
+      const root = await this.fetchHtmlPage("/service/vertretungsplan");
+    
+        const lastUpdate = root.querySelectorAll('div.main_center div:contains("Stand:")')
           .map((el) => el.textContent)
           .join("");
-      })
-      .filter((f) => f.trim());
-    return fundsachen;
+        const dateTimeMatch = lastUpdate.match(/Stand:\s(\d{2}\.\d{2}\.\d{4})\s(\d{2}:\d{2}:\d{2})/);
+        let jsDate : Date|undefined = undefined;
+        if (dateTimeMatch) {
+          const [_, datePart, timePart] = dateTimeMatch;
+    
+          // Convert to a JavaScript Date object
+          const [day, month, year] = datePart.split('.').map(Number);
+          const [hours, minutes, seconds] = timePart.split(':').map(Number);
+          jsDate = new Date(year, month - 1, day, hours, minutes, seconds);
+        }
+    
+    
+        const vertretungsplan: VertretungsPlan = {
+          lastUpdate: jsDate,
+          substitutions: []
+        };
+    
+        root.querySelectorAll('div.main_center div.list.bold:contains("KW")').forEach((element) => {
+          const datestring = element.textContent;
+    
+          const match = datestring.match(/(\d{2})\.(\d{2})\.(\d{4})/);
+          if (!match || match.length != 4) {
+            return;
+          }
+          const substitutionDate = new Date(+match[3], +match[2] - 1, +match[1]);
+    
+          // find matching table
+          const table = element.nextElementSibling;
+          if (!table || !table.matches("table")) {
+              return;
+          }
+    
+          // row might contain note about 'Keine Vertretungen'
+          if (table.querySelector('tr:nth-child(2) td[align=center]:contains(Keine Vertretungen)')) {
+              return;
+          }
+    
+          table.querySelectorAll('tr:not(.vp_plan_head)').forEach((row) => {
+            const span = row.querySelector("td:nth-child(4) span");
+            const spanText = span?.textContent.trim() ?? "";
+            span?.remove();
+            vertretungsplan.substitutions.push({
+              date: substitutionDate,
+              period: Number.parseInt(
+                row.querySelector("td:nth-child(1)")?.textContent ?? ""
+              ),
+              originalTeacher:
+                row.querySelector("td:nth-child(2)")?.textContent ?? "",
+              substituteTeacher:
+                row.querySelector("td:nth-child(3)")?.textContent ?? "",
+              substituteClass: spanText,
+              originalClass: spanText,
+              room: row.querySelector("td:nth-child(5)")?.textContent ?? "",
+              note: row.querySelector("td:nth-child(6)")?.textContent ?? ""
+            });
+          });
+        });
+        return vertretungsplan;
+      
+    });
   }
-  /** get parents letters */
+
   async getElternbriefe(): Promise<Elternbrief[]> {
-    const { data } = await this.client.get(
-      `https://${this.short}.eltern-portal.org/aktuelles/elternbriefe`
-    );
-    const root = parse(data);
+    return this.runExclusive(() => this.fetchElternbriefe());
+  }
+
+  private async fetchElternbriefe(): Promise<Elternbrief[]> {
+    const root = await this.fetchHtmlPage("/aktuelles/elternbriefe");
     root.querySelectorAll(".hidden-lg").forEach((el) => el.remove());
 
     const extractPublishDate = (cellText: string): string => {
@@ -753,85 +1046,71 @@ class ElternPortalApiClient {
     }
 
     return briefe;
+  
   }
 
   async getSchwarzesBrettFile(id: number): Promise<ElternportalFile> {
-    const schwarzesBrett = await this.getSchwarzesBrett();
-    const entry = schwarzesBrett.find((entry) => entry.id === id);
+    return this.runExclusive(async () => {
+      const schwarzesBrett = await this.fetchSchwarzesBrett(false);
+      const entry = schwarzesBrett.find((entry) => entry.id === id);
 
-    if (!entry || !entry.link) {
-      throw new Error("File from Schwarzesbrett not found");
-    }
+      if (!entry || !entry.link) {
+        throw new Error("File from Schwarzesbrett not found");
+      }
 
-    const buffer = await this.getFileBuffer(entry?.link ?? "");
-
-    const file = {
-      name: entry.title,
-      buffer,
-    };
-    return file;
+      const buffer = await this.getFileBuffer(entry.link);
+      return {
+        name: entry.title,
+        buffer,
+      };
+    });
   }
 
   async getElternbrief(
     id: number,
     validateElternbriefReceipt: boolean = true
   ): Promise<ElternportalFile> {
-    const elternbriefe = await this.getElternbriefe();
-    const brief = elternbriefe.find((brief) => brief.id === id);
+    return this.runExclusive(async () => {
+      const elternbriefe = await this.fetchElternbriefe();
+      const brief = elternbriefe.find((brief) => brief.id === id);
 
-    if (!brief || !brief.link) {
-      throw new Error("Elternbrief not found");
-    }
+      if (!brief) {
+        throw new Error("Elternbrief not found");
+      }
+      if (!brief.link) {
+        throw new Error("Elternbrief has no file");
+      }
 
-    const buffer = await this.getFileBuffer(brief?.link ?? "");
+      const buffer = await this.getFileBuffer(brief.link);
 
-    if (validateElternbriefReceipt) {
-      await this.validateElternbriefReceipt(brief);
-    }
+      if (validateElternbriefReceipt) {
+        await this.validateElternbriefReceipt(brief);
+      }
 
-    const file = {
-      name: brief.title,
-      buffer,
-    };
-    return file;
+      return {
+        name: brief.title,
+        buffer,
+      };
+    });
   }
 
   private async validateElternbriefReceipt(elternbrief: Elternbrief) {
     if (elternbrief.readConfirmationId) {
-      await this.client.get(
-        `https://${this.short}.eltern-portal.org/api/elternbrief_bestaetigen.php?eb=${elternbrief.readConfirmationId}`
-      );
+      await this.authedRequest({
+        method: "GET",
+        url: `${this.rootUrl}/api/elternbrief_bestaetigen.php?eb=${encodeURIComponent(
+          String(elternbrief.readConfirmationId)
+        )}`,
+      });
     }
   }
 
   private async getFileBuffer(link: string): Promise<Buffer> {
     const downloadUrl = `https://${this.short}.eltern-portal.org/${link}`;
-    const response = await this.client.get<ArrayBuffer>(downloadUrl, {
+    const response = await this.client.get(downloadUrl, {
       responseType: "arraybuffer",
     });
-    return Buffer.from(response.data);
-  }
-
-  private getIdFromTitle(title: string): number {
-    let hash = 5381;
-    for (let i = 0; i < title.length; i++) {
-      hash = (hash * 33) ^ title.charCodeAt(i); // Multipliziere den Hash und XOR mit dem aktuellen Zeichen
-    }
-    return hash >>> 0; // Umwandlung in eine positive Ganzzahl
-  }
-
-  toDate(dateString: string): Date {
-    const [day, month, year] = dateString.split(".").map(Number);
-    return new Date(year, month - 1, day);
-  }
-
-  // timestamp to date
-  timestampToDate(timestamp: number): Date {
-    return new Date(timestamp);
-  }
-
-  private htmlToPlainText(html: string): string {
-    return parse(html).textContent || "";
+    return Buffer.from(response.data, "binary");
   }
 }
 // =========
