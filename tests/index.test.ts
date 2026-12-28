@@ -614,6 +614,30 @@ describe("parsers", () => {
     expect(plan.days[1]!.substitutions).toEqual([]);
   });
 
+  test("deduplicates and sorts substitutions by date", async () => {
+    mockFetch(() =>
+      html(`<div id="asam_content">
+        <div class="list bold full_width text_center">Mo., 06.04.2026 - KW 15</div>
+        <table class="table">
+          <tr><td>3.</td><td>Kp</td><td>Sm</td><td>Bi</td><td>A204</td><td>Vertretung</td></tr>
+          <tr><td>3.</td><td>Kp</td><td>Sm</td><td>Bi</td><td>A204</td><td>Vertretung</td></tr>
+        </table>
+        <div class="list bold full_width text_center">Fr., 03.04.2026 - KW 14</div>
+        <table class="table">
+          <tr><td>1.</td><td>Ro</td><td>Sm</td><td>E</td><td>A105</td><td>Vertretung</td></tr>
+        </table>
+      </div>`)
+    );
+
+    const client = makeClient();
+    const plan = await client.getVertretungsplan();
+    expect(plan.substitutions).toHaveLength(2);
+    expect(plan.substitutions.map((entry) => entry.date.getDate())).toEqual([3, 6]);
+    expect(plan.days.map((day) => day.date.getDate())).toEqual([3, 6]);
+    expect(plan.days[0]!.substitutions).toHaveLength(1);
+    expect(plan.days[1]!.substitutions).toHaveLength(1);
+  });
+
   test("parses current and archived bulletin items", async () => {
     mockFetch(() =>
       html(`<div id="asam_content">

@@ -940,6 +940,16 @@ class ElternPortalApiClient {
         days: [],
       };
       let currentDay: VertretungsDay | null = null;
+      const seenSubstitutions = new Set<string>();
+      const substitutionKey = (substitution: Vertretung): string =>
+        JSON.stringify(substitution);
+      const addSubstitution = (substitution: Vertretung): void => {
+        const key = substitutionKey(substitution);
+        if (seenSubstitutions.has(key)) return;
+        seenSubstitutions.add(key);
+        vertretungsplan.substitutions.push(substitution);
+        currentDay!.substitutions.push(substitution);
+      };
 
       root.querySelectorAll("div.list, table").forEach((element) => {
         if (element.tagName.toLowerCase() !== "table") {
@@ -1008,10 +1018,15 @@ class ElternPortalApiClient {
             cancelledSubject: spanText,
             subject,
           };
-          vertretungsplan.substitutions.push(substitution);
-          day.substitutions.push(substitution);
+          addSubstitution(substitution);
         });
       });
+
+      const byDate = (a: Vertretung, b: Vertretung): number =>
+        a.date.getTime() - b.date.getTime();
+      vertretungsplan.substitutions.sort(byDate);
+      vertretungsplan.days.sort((a, b) => a.date.getTime() - b.date.getTime());
+      vertretungsplan.days.forEach((day) => day.substitutions.sort(byDate));
 
       return vertretungsplan;
     });
