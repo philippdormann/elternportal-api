@@ -1,7 +1,7 @@
+import { Buffer } from "node:buffer";
 import axios, { AxiosInstance } from "axios";
 import { wrapper } from "axios-cookiejar-support";
-import { load as cheerioLoad } from "cheerio";
-import { JSDOM } from "jsdom";
+import { parse, type HTMLElement } from "node-html-parser";
 import { CookieJar } from "tough-cookie";
 
 type Kid = {
@@ -102,9 +102,9 @@ class ElternPortalApiClient {
       method: "GET",
       url: `https://${this.short}.eltern-portal.org/`,
     });
-    const $ = cheerioLoad(data);
-    const parsedCSRFToken = $(`[name='csrf']`).val() as string;
-    this.csrf = parsedCSRFToken;
+    const root = parse(data);
+    this.csrf =
+      root.querySelector(`[name='csrf']`)?.getAttribute("value") ?? "";
 
     await this.setKid(this.kidId);
   }
@@ -140,12 +140,12 @@ class ElternPortalApiClient {
     const { data } = await this.client.get(
       `https://${this.short}.eltern-portal.org/start`
     );
-    const $ = cheerioLoad(data);
+    const root = parse(data);
     const kids: Kid[] = [];
 
-    $("select.form-control option").each((_index: number, element) => {
-      const id = parseInt($(element).attr("value") || "0");
-      const accountRow = $(element).text().trim();
+    root.querySelectorAll("select.form-control option").forEach((element) => {
+      const id = parseInt(element.getAttribute("value") || "0");
+      const accountRow = element.textContent.trim();
       const firstName = accountRow.split(" ")[0];
       const lastName = accountRow.split(" ")[1];
       const className = accountRow
@@ -166,26 +166,31 @@ class ElternPortalApiClient {
     const { data } = await this.client.get(
       `https://${this.short}.eltern-portal.org/aktuelles/schwarzes_brett`
     );
-    const $ = cheerioLoad(data);
+    const root = parse(data);
     const posts: SchwarzesBrettBox[] = [];
 
-    $(".container .grid-item").each((_index: number, element) => {
-      const dateStart = $(element)
-        .find(".text-right")
-        .text()
+    root.querySelectorAll(".container .grid-item").forEach((element) => {
+      const dateStart = element
+        .querySelectorAll(".text-right")
+        .map((el) => el.textContent)
+        .join("")
         .trim()
         .replace("eingestellt am ", "")
         .replace(" 00:00:00", "")
         .replace(",,", '"');
-      const title = $(element).find("h4").text().trim().replace(",,", '"');
+      const title = element
+        .querySelectorAll("h4")
+        .map((el) => el.textContent)
+        .join("")
+        .trim()
+        .replace(",,", '"');
       const content = this.htmlToPlainText(
-        $(element)
-          .find("p:not(.text-right)")
-          .map((_i, el) => $(el).html())
-          .get()
+        element
+          .querySelectorAll("p:not(.text-right)")
+          .map((el) => el.innerHTML)
           .join("<br>")
       );
-      const link = $(element).find("a").attr("href");
+      const link = element.querySelector("a")?.getAttribute("href");
       const id = parseInt(link?.split("repo=")[1].split("&")[0] ?? "0");
 
       posts.push({
@@ -200,15 +205,26 @@ class ElternPortalApiClient {
     });
 
     if (includeArchived) {
-      $(".arch .well").each((_index: number, element) => {
-        const link = $(element).find("a").attr("href");
+      root.querySelectorAll(".arch .well").forEach((element) => {
+        const link = element.querySelector("a")?.getAttribute("href");
         const id = parseInt(link?.split("?")[1].split("repo")[0] ?? "0");
-        const title = $(element).find("h4").text().trim().replace(",,", '"');
-        const content = $(element)
-          .find(".col-sm-9 p")
-          .text()
+        const title = element
+          .querySelectorAll("h4")
+          .map((el) => el.textContent)
+          .join("")
+          .trim()
           .replace(",,", '"');
-        const dates = $(element).find(".col-md-2 p").text().trim().split(" - ");
+        const content = element
+          .querySelectorAll(".col-sm-9 p")
+          .map((el) => el.textContent)
+          .join("")
+          .replace(",,", '"');
+        const dates = element
+          .querySelectorAll(".col-md-2 p")
+          .map((el) => el.textContent)
+          .join("")
+          .trim()
+          .split(" - ");
         const dateStart = dates[0];
         const dateEnd = dates[1];
 
@@ -231,17 +247,19 @@ class ElternPortalApiClient {
     const { data } = await this.client.get(
       `https://${this.short}.eltern-portal.org/service/schulinformationen`
     );
-    const $ = cheerioLoad(data);
-    $("table").remove();
-    $(".hidden-lg").remove();
-    let infos =
-      ($("#asam_content").html() as string) || "".replaceAll(`\n`, "<br>");
-    const schoolInfos = cheerioLoad(infos)(".row")
-      .get()
+    const root = parse(data);
+    root.querySelectorAll("table").forEach((el) => el.remove());
+    root.querySelectorAll(".hidden-lg").forEach((el) => el.remove());
+    const infos = root.querySelector("#asam_content")?.innerHTML ?? "";
+    const schoolInfos = parse(infos)
+      .querySelectorAll(".row")
       .map((ele) => {
         return {
-          key: $(ele).find(".col-md-4").text(),
-          value: $(ele).find(".col-md-6").html() as string,
+          key: ele
+            .querySelectorAll(".col-md-4")
+            .map((el) => el.textContent)
+            .join(""),
+          value: ele.querySelector(".col-md-6")?.innerHTML ?? "",
         };
       });
     return schoolInfos;
@@ -282,13 +300,14 @@ class ElternPortalApiClient {
       method: "GET",
       url: `https://${this.short}.eltern-portal.org/service/termine/liste/schulaufgaben#10`,
     });
-    const $ = cheerioLoad(data);
+    const root = parse(data);
     const schulaufgaben: Schulaufgabe[] = [];
 
-    $(".container #asam_content .row .no_padding_md .table2 tbody tr").each(
-      (index, element) => {
-        const datum = $(element).find("td").eq(0).text().trim();
-        const titel = $(element).find("td").eq(2).text().trim();
+    root.querySelectorAll(".container #asam_content .row .no_padding_md .table2 tbody tr").forEach(
+      (element) => {
+        const cells = element.querySelectorAll("td");
+        const datum = cells[0]?.textContent.trim() ?? "";
+        const titel = cells[2]?.textContent.trim() ?? "";
 
         if (titel && datum) {
           const schaulaufgabe: Schulaufgabe = {
@@ -329,17 +348,17 @@ class ElternPortalApiClient {
     const { data } = await this.client.get(
       `https://${this.short}.eltern-portal.org/service/stundenplan`
     );
-    const $ = cheerioLoad(data);
-    const tmp = $("#asam_content > div > table > tbody tr td");
+    const root = parse(data);
+    const tmp = root.querySelectorAll("#asam_content > div > table > tbody tr td");
     // @ts-ignore
     let rows = [];
     let std = 0;
-    tmp.each((_index: number, element) => {
+    tmp.forEach((element) => {
       // replace <br> with \n to catch all versions 
-      $(element).find("br").replaceWith("\n");
-      const values = $(element).text().split("\n");
+      element.querySelectorAll("br").forEach((br) => br.replaceWith("\n"));
+      const values = element.textContent.split("\n");
 
-      if ($(element).attr("width") == "15%") {
+      if (element.getAttribute("width") == "15%") {
         const value = parseInt(values[0]);
         std = value
         const detail = (values[1] || "").replaceAll(".", ":");
@@ -361,9 +380,11 @@ class ElternPortalApiClient {
       method: "GET",
       url: `https://${this.short}.eltern-portal.org/service/vertretungsplan`,
     });
-    const $ = cheerioLoad(data);
+    const root = parse(data);
 
-    const lastUpdate = $('div.main_center div:contains("Stand:")').text();
+    const lastUpdate = root.querySelectorAll('div.main_center div:contains("Stand:")')
+      .map((el) => el.textContent)
+      .join("");
     const dateTimeMatch = lastUpdate.match(/Stand:\s(\d{2}\.\d{2}\.\d{4})\s(\d{2}:\d{2}:\d{2})/);
     let jsDate : Date|undefined = undefined;
     if (dateTimeMatch) {
@@ -381,38 +402,43 @@ class ElternPortalApiClient {
       substitutions: []
     };
 
-    $('div.main_center div.list.bold:contains("KW")').each((_index, element) => {
-      const $element = $(element);
-      const datestring = $element.text();
+    root.querySelectorAll('div.main_center div.list.bold:contains("KW")').forEach((element) => {
+      const datestring = element.textContent;
 
       const match = datestring.match(/(\d{2})\.(\d{2})\.(\d{4})/);
       if (!match || match.length != 4) {
-        return false;
+        return;
       }
       const substitutionDate = new Date(+match[3], +match[2] - 1, +match[1]);
 
       // find matching table
-      const table = $element.next();
-      if (!table.is("table")) {
-          return false;
+      const table = element.nextElementSibling;
+      if (!table || !table.matches("table")) {
+          return;
       }
 
       // row might contain note about 'Keine Vertretungen'
-      if (table.has('tr:nth-child(2) td[align=center]:contains(Keine Vertretungen)').length > 0) {
-          return false;
+      if (table.querySelector('tr:nth-child(2) td[align=center]:contains(Keine Vertretungen)')) {
+          return;
       }
 
-      table.find('tr:not(.vp_plan_head)').each((_index, element) => {
-        const $element = $(element);
+      table.querySelectorAll('tr:not(.vp_plan_head)').forEach((row) => {
+        const span = row.querySelector("td:nth-child(4) span");
+        const spanText = span?.textContent.trim() ?? "";
+        span?.remove();
         vertretungsplan.substitutions.push({
           date: substitutionDate,
-          period: Number.parseInt($element.find("td:nth-child(1)").text()),
-          originalTeacher: $element.find("td:nth-child(2)").text(),
-          substituteTeacher: $element.find("td:nth-child(3)").text(),
-          substituteClass: $element.find("td:nth-child(4) span").text().trim(),
-          originalClass: $element.find("td:nth-child(4) span").remove().text().trim(),
-          room: $element.find("td:nth-child(5)").text(),
-          note: $element.find("td:nth-child(6)").text()
+          period: Number.parseInt(
+            row.querySelector("td:nth-child(1)")?.textContent ?? ""
+          ),
+          originalTeacher:
+            row.querySelector("td:nth-child(2)")?.textContent ?? "",
+          substituteTeacher:
+            row.querySelector("td:nth-child(3)")?.textContent ?? "",
+          substituteClass: spanText,
+          originalClass: spanText,
+          room: row.querySelector("td:nth-child(5)")?.textContent ?? "",
+          note: row.querySelector("td:nth-child(6)")?.textContent ?? ""
         });
       });
     });
@@ -423,17 +449,20 @@ class ElternPortalApiClient {
     const { data } = await this.client.get(
       `https://${this.short}.eltern-portal.org/suche/fundsachen`
     );
-    const $ = cheerioLoad(data);
-    $("table").remove();
-    $(".hidden-lg").remove();
-    let fundsachenhtml = ($("#asam_content").html() as string).replaceAll(
+    const root = parse(data);
+    root.querySelectorAll("table").forEach((el) => el.remove());
+    root.querySelectorAll(".hidden-lg").forEach((el) => el.remove());
+    let fundsachenhtml = (root.querySelector("#asam_content")?.innerHTML ?? "").replaceAll(
       `\n`,
       "<br>"
     );
-    const fundsachen = cheerioLoad(fundsachenhtml)(".row")
-      .get()
-      .map((ele: any) => {
-        return $(ele).find(".caption").text();
+    const fundsachen = parse(fundsachenhtml)
+      .querySelectorAll(".row")
+      .map((ele) => {
+        return ele
+          .querySelectorAll(".caption")
+          .map((el) => el.textContent)
+          .join("");
       })
       .filter((f) => f.trim());
     return fundsachen;
@@ -443,8 +472,8 @@ class ElternPortalApiClient {
     const { data } = await this.client.get(
       `https://${this.short}.eltern-portal.org/aktuelles/elternbriefe`
     );
-    const $ = cheerioLoad(data);
-    $(".hidden-lg").remove();
+    const root = parse(data);
+    root.querySelectorAll(".hidden-lg").forEach((el) => el.remove());
 
     const extractPublishDate = (cellText: string): string => {
       const beforeClasses = cellText.split(/Klasse\/n:/i)[0] ?? cellText;
@@ -461,24 +490,36 @@ class ElternPortalApiClient {
       return days[days.length - 1]?.[1] ?? "";
     };
 
-    const parseElternbriefDetail = (detailEle: Parameters<typeof $>[0]) => {
-      const $detail = $(detailEle);
-      const $cell = $detail.find("td:first");
-      const cellText = $cell.text();
+    const parseElternbriefDetail = (detailEle: HTMLElement) => {
+      const $cell = detailEle.querySelector("td");
+      if (!$cell) {
+        return {
+          readConfirmationId: undefined,
+          title: "",
+          messageText: "",
+          classes: "",
+          date: "",
+          link: "",
+        };
+      }
+      const cellText = $cell.textContent;
 
       const readConfirmationStringId = $cell
-        .find("a")
-        .toArray()
-        .map((anchor) => $(anchor).attr("onclick"))
+        .querySelectorAll("a")
+        .map((anchor) => anchor.getAttribute("onclick"))
         .find((onclick) => onclick?.includes("eb_bestaetigung"))
         ?.match(/eb_bestaetigung\((\d+)\)/)?.[1];
       const readConfirmationId = readConfirmationStringId
         ? parseInt(readConfirmationStringId)
         : undefined;
 
-      let title = $cell.find("h4").text().trim();
+      let title = $cell
+        .querySelectorAll("h4")
+        .map((el) => el.textContent)
+        .join("")
+        .trim();
       if (!title) {
-        const anchorText = $cell.find("a").first().text().trim();
+        const anchorText = $cell.querySelector("a")?.textContent.trim() ?? "";
         title = anchorText
           .split(/\(\s*keine Datei/i)[0]!
           .replace(
@@ -500,22 +541,18 @@ class ElternPortalApiClient {
             ) ?? "";
       }
 
-      const messageText = $cell
-        .clone()
-        .children()
-        .remove()
-        .end()
-        .text()
-        .trim();
+      const cellClone = $cell.clone() as HTMLElement;
+      cellClone.querySelectorAll("*").forEach((el) => el.remove());
+      const messageText = cellClone.textContent.trim();
       const classes = $cell
-        .find("span[style='font-size: 8pt;']")
-        .text()
+        .querySelectorAll("span[style='font-size: 8pt;']")
+        .map((el) => el.textContent)
+        .join("")
         .replace("Klasse/n: ", "");
       const link =
         $cell
-          .find("a[href]")
-          .toArray()
-          .map((anchor) => $(anchor).attr("href") ?? "")
+          .querySelectorAll("a[href]")
+          .map((anchor) => anchor.getAttribute("href") ?? "")
           .find((href) => href.length > 0 && !href.startsWith("javascript:")) ??
         "";
 
@@ -529,17 +566,21 @@ class ElternPortalApiClient {
       };
     };
 
-    const rows = $("tr").get();
+    const rows = root.querySelectorAll("tr");
     const briefe: Elternbrief[] = [];
 
     for (let i = 0; i < rows.length; i++) {
-      const $row = $(rows[i]!);
-      const idMatch = $row.find("td:first").text().trim().match(/^#(\d+)$/);
+      const $row = rows[i]!;
+      const idMatch = $row
+        .querySelector("td")
+        ?.textContent.trim()
+        .match(/^#(\d+)$/);
       if (!idMatch) {
         continue;
       }
 
-      const statusOriginal = $row.find("td:last").html() as string;
+      const rowCells = $row.querySelectorAll("td");
+      const statusOriginal = rowCells[rowCells.length - 1]?.innerHTML ?? "";
       let status = "read";
       if (statusOriginal.includes("noch nicht")) {
         status = "unread";
@@ -644,8 +685,7 @@ class ElternPortalApiClient {
   }
 
   private htmlToPlainText(html: string): string {
-    const dom = new JSDOM(html);
-    return dom.window.document.body.textContent || "";
+    return parse(html).textContent || "";
   }
 }
 // =========
