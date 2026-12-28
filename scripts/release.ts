@@ -3,6 +3,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { cancel, confirm, intro, isCancel, log, note, outro, select, text } from "@clack/prompts";
 
 type Bump = "patch" | "minor" | "major";
+type NotesMode = "github" | "commits";
 
 function fail(message: string): never {
 	log.error(message);
@@ -61,6 +62,10 @@ function readJson(path: string) {
 
 function writeJson(path: string, data: unknown) {
 	writeFileSync(path, `${JSON.stringify(data, null, "\t")}\n`);
+}
+
+function shellQuote(value: string) {
+	return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 intro("Release");
@@ -122,6 +127,21 @@ if (run("git", ["rev-parse", "-q", "--verify", `refs/tags/${nextVersion}`], { ca
 	fail(`Tag ${nextVersion} already exists.`);
 }
 
+const notesMode = await select({
+	message: "Select the GitHub release notes",
+	options: [
+		{ value: "github", label: "GitHub generated", hint: "merged pull requests only" },
+		{ value: "commits", label: "All commits", hint: "every commit since the last release" },
+	],
+});
+if (isCancel(notesMode)) {
+	cancel("Release cancelled.");
+	process.exit(0);
+}
+
+const previousTagResult = run("git", ["describe", "--tags", "--abbrev=0"], { capture: true });
+const previousTag = previousTagResult.status === 0 ? previousTagResult.stdout.trim() : null;
+
 const proceed = await confirm({
 	message: `Release ${currentVersion} -> ${nextVersion}? This commits, tags, pushes and creates a GitHub release.`,
 	initialValue: false,
@@ -129,6 +149,19 @@ const proceed = await confirm({
 if (isCancel(proceed) || !proceed) {
 	cancel("Release cancelled.");
 	process.exit(0);
+}
+
+let commitNotes = "";
+if (notesMode === "commits") {
+	const range = previousTag ? `${previousTag}..HEAD` : "HEAD";
+	const logResult = run("git", ["log", "--pretty=format:- %s (%h)", range], { capture: true });
+	if (logResult.status !== 0) {
+		fail(`Could not read commits since ${previousTag ?? "the first commit"}.`);
+	}
+	commitNotes = logResult.stdout.trim();
+	if (!commitNotes) {
+		fail(`No commits found since ${previousTag ?? "the first commit"}.`);
+	}
 }
 
 pkg.version = nextVersion;
@@ -147,22 +180,37 @@ runOrFail("git", ["add", "package.json", "jsr.json", "bun.lock"], "git add faile
 runOrFail("git", ["commit", "-m", `chore(release): ${nextVersion}`], "git commit failed.");
 runOrFail("git", ["tag", "-a", nextVersion, "-m", `Release ${nextVersion}`], "git tag failed.");
 
+const manualReleaseCommand =
+	notesMode === "commits"
+		? `gh release create ${nextVersion} --title ${nextVersion} --notes ${shellQuote(commitNotes)} --latest`
+		: `gh release create ${nextVersion} --title ${nextVersion} --generate-notes --latest`;
+
 log.step(`Pushing commit and tag ${nextVersion}`);
 const push = run("git", ["push", "--atomic", "origin", "HEAD", nextVersion]);
 if (push.status !== 0) {
-	fail(`Push failed. The commit and tag ${nextVersion} exist locally. Push them, then run: gh release create ${nextVersion} --title ${nextVersion} --generate-notes --latest`);
+	fail(`Push failed. The commit and tag ${nextVersion} exist locally. Push them, then run: ${manualReleaseCommand}`);
 }
 
 const ghVersion = run("gh", ["--version"], { capture: true });
 if (ghVersion.status !== 0) {
-	fail(`gh CLI is not available. Run: gh release create ${nextVersion} --title ${nextVersion} --generate-notes --latest`);
+	fail(`gh CLI is not available. Run: ${manualReleaseCommand}`);
 }
 
 log.step(`Creating GitHub release ${nextVersion}`);
-const release = run("gh", ["release", "create", nextVersion, "--title", nextVersion, "--generate-notes", "--latest"]);
+const ghArgs = ["release", "create", nextVersion, "--title", nextVersion, "--latest"];
+if (notesMode === "commits") {
+	ghArgs.push("--notes", commitNotes);
+} else {
+	ghArgs.push("--generate-notes");
+}
+const release = run("gh", ghArgs);
 if (release.status !== 0) {
-	fail(`GitHub release was not created. Run: gh release create ${nextVersion} --title ${nextVersion} --generate-notes --latest`);
+	fail(`GitHub release was not created. Run: ${manualReleaseCommand}`);
 }
 
-note(`Pushed tag ${nextVersion} and created the GitHub release. The release notes list all changes since the last release.`, "Release done");
+const notesSummary =
+	notesMode === "commits"
+		? "The release notes list all commits since the last release."
+		: "The release notes list merged pull requests since the last release.";
+note(`Pushed tag ${nextVersion} and created the GitHub release. ${notesSummary}`, "Release done");
 outro(`Released ${nextVersion}`);
