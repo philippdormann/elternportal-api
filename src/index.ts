@@ -1,6 +1,4 @@
 import { Buffer } from "node:buffer";
-import axios, { AxiosInstance } from "axios";
-import { wrapper } from "axios-cookiejar-support";
 import { parse, type HTMLElement } from "node-html-parser";
 import { CookieJar } from "tough-cookie";
 
@@ -71,6 +69,155 @@ type VertretungsPlan = {
   lastUpdate: Date|undefined,
   substitutions: Vertretung[]
 };
+type RequestOptions = {
+  method?: string;
+  url: string;
+  headers?: Record<string, string>;
+  data?: unknown;
+  params?: Record<string, string | number>;
+  responseType?: "arraybuffer";
+};
+type FetchResponse<T = any> = {
+  data: T;
+  status: number;
+  headers: Headers;
+};
+class FetchClient {
+  jar: CookieJar;
+  maxRedirects = 5;
+
+  constructor(jar: CookieJar) {
+    this.jar = jar;
+  }
+
+  async request<T = any>(options: RequestOptions): Promise<FetchResponse<T>> {
+    const url = new URL(options.url);
+    for (const [key, value] of Object.entries(options.params ?? {})) {
+      url.searchParams.set(key, String(value));
+    }
+
+    const baseHeaders = new Headers(options.headers);
+    let method = (options.method ?? "GET").toUpperCase();
+    let body = this.serializeBody(options.data, options.headers);
+    let currentUrl = url.toString();
+
+    for (let redirects = 0; ; redirects++) {
+      if (redirects > this.maxRedirects) {
+        throw new Error(`Too many redirects (${this.maxRedirects})`);
+      }
+
+      const headers = new Headers(baseHeaders);
+      const cookie = this.jar.getCookieStringSync(currentUrl);
+      if (cookie) {
+        headers.set("cookie", cookie);
+      }
+
+      const response = await fetch(currentUrl, {
+        method,
+        headers,
+        body,
+        redirect: "manual",
+      });
+
+      this.saveCookies(response, currentUrl);
+
+      if (this.isRedirect(response.status)) {
+        const location = response.headers.get("location");
+        if (location) {
+          if (response.body) {
+            await response.body.cancel().catch(() => {});
+          }
+          if (
+            response.status === 303 ||
+            ((response.status === 301 || response.status === 302) && method === "POST")
+          ) {
+            method = "GET";
+            body = undefined;
+            baseHeaders.delete("content-type");
+            baseHeaders.delete("content-length");
+          }
+          currentUrl = new URL(location, currentUrl).toString();
+          continue;
+        }
+      }
+
+      if (!response.ok) {
+        if (response.body) {
+          await response.body.cancel().catch(() => {});
+        }
+        throw new Error(
+          `Request failed with status ${response.status} for ${method} ${currentUrl}`
+        );
+      }
+
+      if (options.responseType === "arraybuffer") {
+        const data = await response.arrayBuffer();
+        return { data: data as T, status: response.status, headers: response.headers };
+      }
+
+      const text = await response.text();
+      let data: any = text;
+      if (text !== "") {
+        try {
+          data = JSON.parse(text);
+        } catch {
+          // Plain text response, keep the text.
+        }
+      }
+      return { data, status: response.status, headers: response.headers };
+    }
+  }
+
+  async get<T = any>(
+    url: string,
+    options?: Omit<RequestOptions, "url" | "method">
+  ): Promise<FetchResponse<T>> {
+    return this.request<T>({ ...options, method: "GET", url });
+  }
+
+  private isRedirect(status: number): boolean {
+    return [301, 302, 303, 307, 308].includes(status);
+  }
+
+  private saveCookies(response: Response, url: string) {
+    for (const cookie of response.headers.getSetCookie()) {
+      try {
+        this.jar.setCookieSync(cookie, url);
+      } catch {
+        // Ignore cookies that the jar cannot parse.
+      }
+    }
+  }
+
+  private serializeBody(
+    data: unknown,
+    headers?: Record<string, string>
+  ): RequestInit["body"] {
+    if (data === undefined || data === null) return undefined;
+    if (
+      typeof data === "string" ||
+      data instanceof URLSearchParams ||
+      data instanceof FormData ||
+      data instanceof Blob ||
+      data instanceof ArrayBuffer ||
+      ArrayBuffer.isView(data)
+    ) {
+      return data as RequestInit["body"];
+    }
+    const contentType = new Headers(headers).get("content-type") ?? "";
+    if (
+      contentType.toLowerCase().includes("application/x-www-form-urlencoded") &&
+      typeof data === "object"
+    ) {
+      const params = new URLSearchParams();
+      for (const [key, value] of Object.entries(data as Record<string, unknown>)) {
+        params.append(key, String(value ?? ""));
+      }
+      return params;
+    }
+    return JSON.stringify(data);
+  }
+}
 // =========
 /** gives you a new ElternPortalApiClient instance */
 async function getElternportalClient(
@@ -82,7 +229,7 @@ async function getElternportalClient(
 }
 class ElternPortalApiClient {
   jar: CookieJar;
-  client: AxiosInstance;
+  client: FetchClient;
   short: string = "";
   username: string = "";
   password: string = "";
@@ -95,7 +242,7 @@ class ElternPortalApiClient {
     this.kidId = config.kidId || 0;
     //
     this.jar = new CookieJar();
-    this.client = wrapper(axios.create({ jar: this.jar }));
+    this.client = new FetchClient(this.jar);
   }
   async init() {
     const { data } = await this.client.request({
@@ -659,11 +806,10 @@ class ElternPortalApiClient {
 
   private async getFileBuffer(link: string): Promise<Buffer> {
     const downloadUrl = `https://${this.short}.eltern-portal.org/${link}`;
-    const response = await this.client.get(downloadUrl, {
+    const response = await this.client.get<ArrayBuffer>(downloadUrl, {
       responseType: "arraybuffer",
     });
-    const buffer = Buffer.from(response.data, "binary");
-    return buffer;
+    return Buffer.from(response.data);
   }
 
   private getIdFromTitle(title: string): number {
