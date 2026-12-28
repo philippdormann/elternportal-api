@@ -445,69 +445,123 @@ class ElternPortalApiClient {
     );
     const $ = cheerioLoad(data);
     $(".hidden-lg").remove();
-    let tmp = $("tr")
-      .get()
-      .map((ele) => {
-        if (($(ele).find("td:first").html() as string).includes("<h4>")) {
-          const readConfirmationStringId =
-            $(ele)
-              .find("a")
-              .attr("onclick")
-              ?.match(/eb_bestaetigung\((\d+)\)/)![1] ?? undefined;
-          const readConfirmationId = readConfirmationStringId
-            ? parseInt(readConfirmationStringId)
-            : undefined;
-          const title = $(ele).find("td:first a h4").text();
-          $(ele).remove("h4");
-          const messageText = $(ele)
-            .find("td:first")
-            .clone()
-            .children()
-            .remove()
-            .end()
-            .text()
-            .trim();
-          const classes = $(ele)
-            .find("span[style='font-size: 8pt;']")
-            .text()
-            .replace("Klasse/n: ", "");
-          const link = $(ele).find("td:first a").attr("href");
-          const date = $(ele)
-            .find("td:first a")
-            .text()
-            .replace(`${title} `, "");
-          $(ele).remove("a");
-          return {
-            readConfirmationId,
-            title,
-            messageText,
-            classes,
-            date,
-            link,
-          };
-        }
-        const statusOriginal = $(ele).find("td:last").html() as string;
-        let status = "read";
-        if (statusOriginal.includes("noch nicht")) {
-          status = "unread";
-        }
-        return {
-          id: $(ele).find("td:first").html(),
-          status,
-        };
-      });
-    let briefe: Elternbrief[] = [];
-    for (let index = 0; index < tmp.length; index += 2) {
+
+    const extractPublishDate = (cellText: string): string => {
+      const beforeClasses = cellText.split(/Klasse\/n:/i)[0] ?? cellText;
+      const dateTimes = [
+        ...beforeClasses.matchAll(
+          /(\d{1,2}\.\d{1,2}\.\d{4},\s*\d{1,2}:\d{2})/g
+        ),
+      ];
+      if (dateTimes.length > 0) {
+        const last = dateTimes[dateTimes.length - 1]![1]!;
+        return last.replace(/\s+/g, " ");
+      }
+      const days = [...beforeClasses.matchAll(/(\d{1,2}\.\d{1,2}\.\d{4})/g)];
+      return days[days.length - 1]?.[1] ?? "";
+    };
+
+    const parseElternbriefDetail = (detailEle: Parameters<typeof $>[0]) => {
+      const $detail = $(detailEle);
+      const $cell = $detail.find("td:first");
+      const cellText = $cell.text();
+
+      const readConfirmationStringId = $cell
+        .find("a")
+        .toArray()
+        .map((anchor) => $(anchor).attr("onclick"))
+        .find((onclick) => onclick?.includes("eb_bestaetigung"))
+        ?.match(/eb_bestaetigung\((\d+)\)/)?.[1];
+      const readConfirmationId = readConfirmationStringId
+        ? parseInt(readConfirmationStringId)
+        : undefined;
+
+      let title = $cell.find("h4").text().trim();
+      if (!title) {
+        const anchorText = $cell.find("a").first().text().trim();
+        title = anchorText
+          .split(/\(\s*keine Datei/i)[0]!
+          .replace(
+            /\d{1,2}\.\d{1,2}\.\d{4}(?:,\s*\d{1,2}:\d{2})?\s*$/,
+            ""
+          )
+          .trim();
+      }
+      if (!title) {
+        title =
+          cellText
+            .split("\n")
+            .map((line) => line.trim())
+            .find(
+              (line) =>
+                line.length > 0 &&
+                !line.startsWith("Klasse/n:") &&
+                !/^\(\s*keine Datei/i.test(line)
+            ) ?? "";
+      }
+
+      const messageText = $cell
+        .clone()
+        .children()
+        .remove()
+        .end()
+        .text()
+        .trim();
+      const classes = $cell
+        .find("span[style='font-size: 8pt;']")
+        .text()
+        .replace("Klasse/n: ", "");
+      const link =
+        $cell
+          .find("a[href]")
+          .toArray()
+          .map((anchor) => $(anchor).attr("href") ?? "")
+          .find((href) => href.length > 0 && !href.startsWith("javascript:")) ??
+        "";
+
+      return {
+        readConfirmationId,
+        title,
+        messageText,
+        classes,
+        date: extractPublishDate(cellText),
+        link,
+      };
+    };
+
+    const rows = $("tr").get();
+    const briefe: Elternbrief[] = [];
+
+    for (let i = 0; i < rows.length; i++) {
+      const $row = $(rows[i]!);
+      const idMatch = $row.find("td:first").text().trim().match(/^#(\d+)$/);
+      if (!idMatch) {
+        continue;
+      }
+
+      const statusOriginal = $row.find("td:last").html() as string;
+      let status = "read";
+      if (statusOriginal.includes("noch nicht")) {
+        status = "unread";
+      }
+
+      const detailRow = rows[i + 1];
+      if (!detailRow) {
+        continue;
+      }
+
+      const detail = parseElternbriefDetail(detailRow);
       briefe.push({
-        id: parseInt((tmp[index].id as string).replace("#", "")),
-        readConfirmationId: tmp[index + 1].readConfirmationId,
-        status: tmp[index].status ?? "unread",
-        title: tmp[index + 1].title ?? "",
-        messageText: tmp[index + 1].messageText ?? "",
-        classes: tmp[index + 1].classes ?? "",
-        date: tmp[index + 1].date ?? "",
-        link: tmp[index + 1].link ?? "",
+        id: parseInt(idMatch[1]!, 10),
+        readConfirmationId: detail.readConfirmationId,
+        status,
+        title: detail.title,
+        messageText: detail.messageText,
+        classes: detail.classes,
+        date: detail.date,
+        link: detail.link,
       });
+      i++;
     }
 
     return briefe;
