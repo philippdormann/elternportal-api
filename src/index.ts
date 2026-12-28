@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { spawnSync } from "node:child_process";
 import { parse, type HTMLElement } from "node-html-parser";
 import { CookieJar } from "tough-cookie";
 
@@ -65,9 +66,53 @@ type Vertretung = {
   room: string;
   note: string;
 };
+
 type VertretungsPlan = {
   lastUpdate: Date|undefined,
   substitutions: Vertretung[]
+};
+export type Message = {
+  teacherId: number;
+  threadId: number;
+  teacher: string;
+  subject: string;
+  date: string;
+  fromTeacher: boolean;
+  attachment: boolean;
+  unread: boolean;
+};
+export type MessagesPage = {
+  page: number;
+  pages: number;
+  messages: Message[];
+};
+export type MessageAttachment = {
+  name: string;
+  content?: string;
+  buffer?: Buffer;
+};
+export type MessagePost = {
+  from: string;
+  date: string;
+  text: string;
+  attachments: MessageAttachment[];
+};
+export type MessageThread = {
+  subject: string;
+  child: string;
+  posts: MessagePost[];
+};
+export type Teacher = {
+  id: number;
+  name: string;
+  role: string;
+};
+
+
+export type GetMessageOptions = {
+  openUnread?: boolean;
+  includeFiles?: boolean;
+  includeText?: boolean;
 };
 type RequestOptions = {
   method?: string;
@@ -82,10 +127,40 @@ type FetchResponse<T = any> = {
   status: number;
   headers: Headers;
 };
+type ParsedMessageAttachment = MessageAttachment & { href: string };
+type ParsedMessagePost = Omit<MessagePost, "attachments"> & {
+  attachments: ParsedMessageAttachment[];
+};
+type ParsedMessageThread = {
+  subject: string;
+  child: string;
+  posts: ParsedMessagePost[];
+};
+
 class SessionExpiredError extends Error {
   constructor() {
     super("Session expired");
   }
+}
+
+/** Make a file name safe for writing to disk. */
+
+
+/** Save a downloaded file with owner-only permissions (0600). */
+
+
+/** Extract text from a PDF with pdftotext. Returns null if that fails. */
+export function extractPdfText(buffer: Buffer): string | null {
+  if (!buffer.subarray(0, 5).equals(Buffer.from("%PDF-"))) {
+    return null;
+  }
+  const result = spawnSync("pdftotext", ["-layout", "-enc", "UTF-8", "-", "-"], {
+    input: buffer,
+  });
+  if (result.error || result.status !== 0) {
+    return null;
+  }
+  return result.stdout.toString("utf8").trim();
 }
 
 function hasClass(element: HTMLElement, className: string): boolean {
@@ -282,6 +357,7 @@ class FetchClient {
     return JSON.stringify(data);
   }
 }
+
 // =========
 /** gives you a new ElternPortalApiClient instance */
 async function getElternportalClient(
@@ -500,9 +576,88 @@ class ElternPortalApiClient {
   }
 
   /** get array of blackboard items */
-  
+    async getSchwarzesBrett(includeArchived = false): Promise<SchwarzesBrettBox[]> {
+      return this.runExclusive(() => this.fetchSchwarzesBrett(includeArchived));
+    }
 
+    private async fetchSchwarzesBrett(includeArchived: boolean): Promise<SchwarzesBrettBox[]> {
+      const root = await this.fetchHtmlPage("/aktuelles/schwarzes_brett");
+      const posts: SchwarzesBrettBox[] = [];
   
+      root.querySelectorAll(".container .grid-item").forEach((element) => {
+        const dateStart = element
+          .querySelectorAll(".text-right")
+          .map((el) => el.textContent)
+          .join("")
+          .trim()
+          .replace("eingestellt am ", "")
+          .replace(" 00:00:00", "")
+          .replace(",,", '"');
+        const title = element
+          .querySelectorAll("h4")
+          .map((el) => el.textContent)
+          .join("")
+          .trim()
+          .replace(",,", '"');
+        const content = this.htmlToPlainText(
+          element
+            .querySelectorAll("p:not(.text-right)")
+            .map((el) => el.innerHTML)
+            .join("<br>")
+        );
+        const link = element.querySelector("a")?.getAttribute("href");
+        const id = parseInt(link?.split("repo=")[1].split("&")[0] ?? "0");
+  
+        posts.push({
+          id: id == 0 ? this.getIdFromTitle(title) : id,
+          dateStart,
+          dateEnd: null,
+          title,
+          content,
+          archived: false,
+          link,
+        });
+      });
+  
+      if (includeArchived) {
+        root.querySelectorAll(".arch .well").forEach((element) => {
+          const link = element.querySelector("a")?.getAttribute("href");
+          const id = parseInt(link?.split("?")[1].split("repo")[0] ?? "0");
+          const title = element
+            .querySelectorAll("h4")
+            .map((el) => el.textContent)
+            .join("")
+            .trim()
+            .replace(",,", '"');
+          const content = element
+            .querySelectorAll(".col-sm-9 p")
+            .map((el) => el.textContent)
+            .join("")
+            .replace(",,", '"');
+          const dates = element
+            .querySelectorAll(".col-md-2 p")
+            .map((el) => el.textContent)
+            .join("")
+            .trim()
+            .split(" - ");
+          const dateStart = dates[0];
+          const dateEnd = dates[1];
+  
+          posts.push({
+            id,
+            dateStart,
+            dateEnd,
+            title,
+            content,
+            archived: true,
+            link,
+          });
+        });
+      }
+  
+      return posts;
+    
+    }
 
   /** get school infos as key value json array */
   async getSchoolInfos(): Promise<SchoolInfo[]> {
@@ -562,7 +717,31 @@ class ElternPortalApiClient {
   /** get school events of the whole school */
   
 
-  
+    async getSchulaufgabenplan(): Promise<Schulaufgabe[]> {
+      return this.runExclusive(async () => {
+        const root = await this.fetchHtmlPage("/service/termine/liste/schulaufgaben");
+          const schulaufgaben: Schulaufgabe[] = [];
+      
+          root.querySelectorAll(".container #asam_content .row .no_padding_md .table2 tbody tr").forEach(
+            (element) => {
+              const cells = element.querySelectorAll("td");
+              const datum = cells[0]?.textContent.trim() ?? "";
+              const titel = cells[2]?.textContent.trim() ?? "";
+      
+              if (titel && datum) {
+                const schaulaufgabe: Schulaufgabe = {
+                  id: this.getIdFromTitle(titel),
+                  title: titel,
+                  date: this.toDate(datum),
+                };
+                schulaufgaben.push(schaulaufgabe);
+              }
+            }
+          );
+          return schulaufgaben;
+        
+      });
+    }
 
   private getFromAndToParams(from = 0, to = 0): [number, number, number] {
     const now = Date.now();
@@ -618,7 +797,74 @@ class ElternPortalApiClient {
   }
 
   /** get substitutions */
-  
+    async getVertretungsplan(): Promise<VertretungsPlan> {
+      return this.runExclusive(async () => {
+        const root = await this.fetchHtmlPage("/service/vertretungsplan");
+      
+          const lastUpdate = root.querySelectorAll('div.main_center div:contains("Stand:")')
+            .map((el) => el.textContent)
+            .join("");
+          const dateTimeMatch = lastUpdate.match(/Stand:\s(\d{2}\.\d{2}\.\d{4})\s(\d{2}:\d{2}:\d{2})/);
+          let jsDate : Date|undefined = undefined;
+          if (dateTimeMatch) {
+            const [_, datePart, timePart] = dateTimeMatch;
+      
+            // Convert to a JavaScript Date object
+            const [day, month, year] = datePart.split('.').map(Number);
+            const [hours, minutes, seconds] = timePart.split(':').map(Number);
+            jsDate = new Date(year, month - 1, day, hours, minutes, seconds);
+          }
+      
+      
+          const vertretungsplan: VertretungsPlan = {
+            lastUpdate: jsDate,
+            substitutions: []
+          };
+      
+          root.querySelectorAll('div.main_center div.list.bold:contains("KW")').forEach((element) => {
+            const datestring = element.textContent;
+      
+            const match = datestring.match(/(\d{2})\.(\d{2})\.(\d{4})/);
+            if (!match || match.length != 4) {
+              return;
+            }
+            const substitutionDate = new Date(+match[3], +match[2] - 1, +match[1]);
+      
+            // find matching table
+            const table = element.nextElementSibling;
+            if (!table || !table.matches("table")) {
+                return;
+            }
+      
+            // row might contain note about 'Keine Vertretungen'
+            if (table.querySelector('tr:nth-child(2) td[align=center]:contains(Keine Vertretungen)')) {
+                return;
+            }
+      
+            table.querySelectorAll('tr:not(.vp_plan_head)').forEach((row) => {
+              const span = row.querySelector("td:nth-child(4) span");
+              const spanText = span?.textContent.trim() ?? "";
+              span?.remove();
+              vertretungsplan.substitutions.push({
+                date: substitutionDate,
+                period: Number.parseInt(
+                  row.querySelector("td:nth-child(1)")?.textContent ?? ""
+                ),
+                originalTeacher:
+                  row.querySelector("td:nth-child(2)")?.textContent ?? "",
+                substituteTeacher:
+                  row.querySelector("td:nth-child(3)")?.textContent ?? "",
+                substituteClass: spanText,
+                originalClass: spanText,
+                room: row.querySelector("td:nth-child(5)")?.textContent ?? "",
+                note: row.querySelector("td:nth-child(6)")?.textContent ?? ""
+              });
+            });
+          });
+          return vertretungsplan;
+        
+      });
+    }
 
   /** get lost and found items */
   async getFundsachen(): Promise<string[]> {
@@ -644,56 +890,591 @@ class ElternPortalApiClient {
   }
 
   /** get parents letters */
-  
+    async getElternbriefe(): Promise<Elternbrief[]> {
+      return this.runExclusive(() => this.fetchElternbriefe());
+    }
 
+    private async fetchElternbriefe(): Promise<Elternbrief[]> {
+      const root = await this.fetchHtmlPage("/aktuelles/elternbriefe");
+      root.querySelectorAll(".hidden-lg").forEach((el) => el.remove());
   
+      const extractPublishDate = (cellText: string): string => {
+        const beforeClasses = cellText.split(/Klasse\/n:/i)[0] ?? cellText;
+        const dateTimes = [
+          ...beforeClasses.matchAll(
+            /(\d{1,2}\.\d{1,2}\.\d{4},\s*\d{1,2}:\d{2})/g
+          ),
+        ];
+        if (dateTimes.length > 0) {
+          const last = dateTimes[dateTimes.length - 1]![1]!;
+          return last.replace(/\s+/g, " ");
+        }
+        const days = [...beforeClasses.matchAll(/(\d{1,2}\.\d{1,2}\.\d{4})/g)];
+        return days[days.length - 1]?.[1] ?? "";
+      };
+  
+      const parseElternbriefDetail = (detailEle: HTMLElement) => {
+        const $cell = detailEle.querySelector("td");
+        if (!$cell) {
+          return {
+            readConfirmationId: undefined,
+            title: "",
+            messageText: "",
+            classes: "",
+            date: "",
+            link: "",
+          };
+        }
+        const cellText = $cell.textContent;
+  
+        const readConfirmationStringId = $cell
+          .querySelectorAll("a")
+          .map((anchor) => anchor.getAttribute("onclick"))
+          .find((onclick) => onclick?.includes("eb_bestaetigung"))
+          ?.match(/eb_bestaetigung\((\d+)\)/)?.[1];
+        const readConfirmationId = readConfirmationStringId
+          ? parseInt(readConfirmationStringId)
+          : undefined;
+  
+        let title = $cell
+          .querySelectorAll("h4")
+          .map((el) => el.textContent)
+          .join("")
+          .trim();
+        if (!title) {
+          const anchorText = $cell.querySelector("a")?.textContent.trim() ?? "";
+          title = anchorText
+            .split(/\(\s*keine Datei/i)[0]!
+            .replace(
+              /\d{1,2}\.\d{1,2}\.\d{4}(?:,\s*\d{1,2}:\d{2})?\s*$/,
+              ""
+            )
+            .trim();
+        }
+        if (!title) {
+          title =
+            cellText
+              .split("\n")
+              .map((line) => line.trim())
+              .find(
+                (line) =>
+                  line.length > 0 &&
+                  !line.startsWith("Klasse/n:") &&
+                  !/^\(\s*keine Datei/i.test(line)
+              ) ?? "";
+        }
+  
+        const cellClone = $cell.clone() as HTMLElement;
+        cellClone.querySelectorAll("*").forEach((el) => el.remove());
+        const messageText = cellClone.textContent.trim();
+        const classes = $cell
+          .querySelectorAll("span[style='font-size: 8pt;']")
+          .map((el) => el.textContent)
+          .join("")
+          .replace("Klasse/n: ", "");
+        const link =
+          $cell
+            .querySelectorAll("a[href]")
+            .map((anchor) => anchor.getAttribute("href") ?? "")
+            .find((href) => href.length > 0 && !href.startsWith("javascript:")) ??
+          "";
+  
+        return {
+          readConfirmationId,
+          title,
+          messageText,
+          classes,
+          date: extractPublishDate(cellText),
+          link,
+        };
+      };
+  
+      const rows = root.querySelectorAll("tr");
+      const briefe: Elternbrief[] = [];
+  
+      for (let i = 0; i < rows.length; i++) {
+        const $row = rows[i]!;
+        const idMatch = $row
+          .querySelector("td")
+          ?.textContent.trim()
+          .match(/^#(\d+)$/);
+        if (!idMatch) {
+          continue;
+        }
+  
+        const rowCells = $row.querySelectorAll("td");
+        const statusOriginal = rowCells[rowCells.length - 1]?.innerHTML ?? "";
+        let status = "read";
+        if (statusOriginal.includes("noch nicht")) {
+          status = "unread";
+        }
+  
+        const detailRow = rows[i + 1];
+        if (!detailRow) {
+          continue;
+        }
+  
+        const detail = parseElternbriefDetail(detailRow);
+        briefe.push({
+          id: parseInt(idMatch[1]!, 10),
+          readConfirmationId: detail.readConfirmationId,
+          status,
+          title: detail.title,
+          messageText: detail.messageText,
+          classes: detail.classes,
+          date: detail.date,
+          link: detail.link,
+        });
+        i++;
+      }
+  
+      return briefe;
+    
+    }
 
   /** confirm the receipt of a parent letter and return its new state */
   
 
   /** list teacher message threads */
-  
+  async getMessages(page = 1): Promise<MessagesPage> {
+    return this.runExclusive(() => this.fetchMessages(page));
+  }
 
-  
+  private async fetchMessages(page = 1): Promise<MessagesPage> {
+    const targetPage = Math.max(1, page);
+    const path = `/meldungen/kommunikation_fachlehrer?page=${targetPage}`;
+    const root = parse(String(await this.getPage(path)));
+    return this.parseMessages(root);
+  }
 
-  
+  private parseMessages(root: HTMLElement): MessagesPage {
+    const path = "/meldungen/kommunikation_fachlehrer";
+    const table = root.querySelector("table#messages-fachlehrer-table");
+    if (!table) {
+      throw new Error(`${path}: message table missing, portal layout changed?`);
+    }
+    const out: MessagesPage = { page: 1, pages: 1, messages: [] };
+    const pagination = root.querySelector(".pagination.menu");
+    if (pagination) {
+      const items = pagination.querySelectorAll("a.item");
+      if (items.length > 0) {
+        out.pages = items.length;
+        const activeIndex = items.findIndex((item) => hasClass(item, "active"));
+        out.page = activeIndex >= 0 ? activeIndex + 1 : 1;
+      }
+    }
+    table.querySelectorAll("tbody tr.message-row").forEach((row) => {
+      const onclick = row.getAttribute("onclick") ?? "";
+      const match = /showMessageFachlehrer\(\s*(\d+)\s*,\s*(\d+)\s*\)/.exec(
+        onclick
+      );
+      if (!match) return;
+      const cells = row.querySelectorAll("td");
+      const direction = cells[1]?.getAttribute("title") ?? "";
+      const subjectCell = cells[2];
+      out.messages.push({
+        teacherId: parseInt(match[1]!, 10),
+        threadId: parseInt(match[2]!, 10),
+        teacher: normalizeWhitespace(cells[0]?.textContent ?? ""),
+        subject: normalizeWhitespace(subjectCell?.textContent ?? ""),
+        date: normalizeWhitespace(cells[3]?.textContent ?? ""),
+        fromTeacher: direction.includes("Lehrkraft"),
+        attachment: Boolean(subjectCell?.querySelector("i.paperclip")),
+        unread: hasClass(row, "unread"),
+      });
+    });
+    return out;
+  }
 
   /** list teachers for new messages */
-  
+  async getTeachers(): Promise<Teacher[]> {
+    return this.runExclusive(async () => {
+      const path = "/meldungen/kommunikation_fachlehrer/";
+      const root = parse(String(await this.getPage(path)));
+      const cards = root.querySelectorAll("#messages-fachlehrer-cards .card");
+      if (cards.length === 0) {
+        throw new Error(`${path}: teacher list missing, portal layout changed?`);
+      }
+      const teachers: Teacher[] = [];
+      cards.forEach((card) => {
+        const anchors = card.querySelectorAll("a[href]");
+        const href = anchors[anchors.length - 1]?.getAttribute("href") ?? "";
+        const match = /(\d+)\/?$/.exec(href);
+        if (!match) return;
+        teachers.push({
+          id: parseInt(match[1]!, 10),
+          name: normalizeWhitespace(card.querySelector(".header")?.textContent ?? ""),
+          role: normalizeWhitespace(card.querySelector(".meta")?.textContent ?? ""),
+        });
+      });
+      return teachers;
+    });
+  }
 
-  
+  private messageThreadPath(message: Message): string {
+    return `/meldungen/kommunikation_fachlehrer/${message.teacherId}/${message.threadId}`;
+  }
 
-  
+  private async findThread(threadId: number): Promise<Message> {
+    for (let page = 1, pages = 1; page <= pages; page++) {
+      const result = await this.fetchMessages(page);
+      pages = result.pages;
+      const match = result.messages.find((message) => message.threadId === threadId);
+      if (match) {
+        return match;
+      }
+    }
+    throw new Error(
+      `Thread ${threadId} not in the message list; take threadId from getMessages()`
+    );
+  }
 
   /** get one teacher message thread, optionally with file buffers and PDF text */
-  
+  async getMessage(
+    threadId: number,
+    options: GetMessageOptions = {}
+  ): Promise<MessageThread> {
+    return this.runExclusive(async () => {
+      const message = await this.findThread(threadId);
+      if (message.unread && !options.openUnread) {
+        throw new Error(
+          `Thread ${threadId} is unread; opening marks it read. Pass openUnread: true to open it.`
+        );
+      }
+      const path = this.messageThreadPath(message);
+      const root = await this.fetchDocument(path);
+      const parsed = this.parseThread(root, path);
+      const shouldDownload = Boolean(options.includeFiles || options.includeText);
 
-  
+      if (shouldDownload) {
+        for (const post of parsed.posts) {
+          for (const attachment of post.attachments) {
+            const buffer = await this.downloadFileBuffer(attachment.href);
+            if (options.includeFiles) {
+              attachment.buffer = buffer;
+            }
+            if (options.includeText) {
+              const isPdf = buffer.subarray(0, 5).equals(Buffer.from("%PDF-"));
+              attachment.content = isPdf
+                ? (extractPdfText(buffer) ?? "")
+                : this.plainTextAttachment(buffer);
+            }
+          }
+        }
+      }
 
-  
+      return this.toPublicThread(parsed);
+    });
+  }
 
-  
+  private plainTextAttachment(buffer: Buffer): string {
+    const preview = buffer.subarray(0, 512).toString("utf8");
+    if (preview.includes("\u0000")) return "";
+    return buffer.toString("utf8").trim();
+  }
 
-  
+  private parseThread(root: HTMLElement, path: string): ParsedMessageThread {
+    const grid = root.querySelector("#message-thread-grid");
+    if (!grid) {
+      throw new Error(`${path}: #message-thread-grid missing, portal layout changed?`);
+    }
+    const thread: ParsedMessageThread = { subject: "", child: "", posts: [] };
+    const rows = grid
+      .querySelectorAll(".row")
+      .filter((row) => row.parentNode === grid);
 
-  
+    rows.forEach((row) => {
+      const columns = row
+        .querySelectorAll(".column")
+        .filter((column) => column.parentNode === row);
+      const left = columns[0];
+      const right = columns[1];
+      if (!left || !right) return;
+      const label = normalizeWhitespace(left.textContent);
+
+      if (label === "Betreff:") {
+        thread.subject = normalizeWhitespace(right.textContent);
+        return;
+      }
+      if (label === "Für:") {
+        thread.child = normalizeWhitespace(right.textContent);
+        return;
+      }
+
+      const segment = right.querySelector(".ui.segment");
+      if (segment) {
+        const dateMatch = /\(([^)]*)\)/.exec(label);
+        const sender =
+          normalizeWhitespace(left.querySelector("span.text")?.textContent ?? "") ||
+          normalizeWhitespace(label.split(":")[0] ?? "");
+        thread.posts.push({
+          from: sender,
+          date: dateMatch ? dateMatch[1]!.trim() : "",
+          text: this.textFromHtml(segment.innerHTML),
+          attachments: [],
+        });
+        return;
+      }
+
+      const anchors = right
+        .querySelectorAll("a[href]")
+        .filter((anchor) => (anchor.getAttribute("href") ?? "").includes("get_file"));
+      if (anchors.length > 0 && thread.posts.length > 0) {
+        const last = thread.posts[thread.posts.length - 1]!;
+        anchors.forEach((anchor) => {
+          last.attachments.push({
+            name: normalizeWhitespace(anchor.textContent),
+            href: anchor.getAttribute("href") ?? "",
+          });
+        });
+      }
+    });
+
+    return thread;
+  }
+
+  private toPublicThread(thread: ParsedMessageThread): MessageThread {
+    return {
+      subject: thread.subject,
+      child: thread.child,
+      posts: thread.posts.map((post) => ({
+        from: post.from,
+        date: post.date,
+        text: post.text,
+        attachments: post.attachments.map((attachment) => {
+          const result: MessageAttachment = { name: attachment.name };
+          if (attachment.content !== undefined) result.content = attachment.content;
+          if (attachment.buffer !== undefined) result.buffer = attachment.buffer;
+          return result;
+        }),
+      })),
+    };
+  }
+
+  private formCsrf(root: HTMLElement, path: string): string {
+    const csrf =
+      root.querySelector("form input[name='csrf']")?.getAttribute("value") ??
+      root.querySelector("input[name='csrf']")?.getAttribute("value");
+    if (!csrf) {
+      throw new Error(`${path}: form/CSRF missing, portal layout changed?`);
+    }
+    return csrf;
+  }
+
+  private async postMultipart(
+    path: string,
+    fields: Record<string, string>
+  ): Promise<void> {
+    await this.ensureLoggedIn();
+    const form = new FormData();
+    for (const [key, value] of Object.entries(fields)) {
+      form.append(key, value);
+    }
+    const response = await this.client.request({
+      method: "POST",
+      url: `${this.rootUrl}${path}`,
+      data: form,
+    });
+    if (this.isLoginPage(response.data)) {
+      this.loggedIn = false;
+      throw new Error(`POST ${path}: session expired, message not sent. Try again.`);
+    }
+  }
 
   /** reply in an existing teacher message thread */
-  
+  async replyToMessage(threadId: number, text: string): Promise<MessageThread> {
+    return this.runExclusive(async () => {
+      const trimmed = text.trim();
+      if (!trimmed) {
+        throw new Error("Text empty");
+      }
+      const message = await this.findThread(threadId);
+      const path = this.messageThreadPath(message);
+      const root = await this.fetchDocument(path);
+      const csrf = this.formCsrf(root, path);
+      await this.postMultipart(
+        "/includes/meldungen_dir/kommunikation_fachlehrer_db_ins.php",
+        {
+          csrf,
+          nachricht_kom_fach: trimmed,
+          kob_id: String(threadId),
+          teacher_id: String(message.teacherId),
+        }
+      );
+      const updatedRoot = await this.fetchDocument(path);
+      const updated = this.toPublicThread(this.parseThread(updatedRoot, path));
+      const last = updated.posts[updated.posts.length - 1];
+      if (
+        !last ||
+        normalizeWhitespace(last.text) !== normalizeWhitespace(trimmed)
+      ) {
+        throw new Error(
+          "Message sent, but it is not visible in the thread. Check the portal."
+        );
+      }
+      return updated;
+    });
+  }
 
   /** start a new teacher message thread */
-  
+  async sendMessage(
+    teacherId: number,
+    subject: string,
+    text: string
+  ): Promise<Message> {
+    return this.runExclusive(async () => {
+      const normalizedSubject = normalizeWhitespace(subject);
+      const trimmedText = text.trim();
+      if (!normalizedSubject || !trimmedText) {
+        throw new Error("Subject and text are required");
+      }
+      if ([...normalizedSubject].length > 128) {
+        throw new Error("Subject has more than 128 characters");
+      }
+      const path = `/meldungen/kommunikation_fachlehrer/${teacherId}`;
+      const root = await this.fetchDocument(path);
+      const csrf = this.formCsrf(root, path);
+      await this.postMultipart(
+        "/includes/meldungen_dir/kommunikation_fachlehrer_db_ins.php",
+        {
+          csrf,
+          teacher_id: String(teacherId),
+          new_betreff: normalizedSubject,
+          nachricht_kom_fach: trimmedText,
+        }
+      );
+      const result = await this.fetchMessages(1);
+      const match = result.messages.find(
+        (message) => message.subject === normalizedSubject
+      );
+      if (!match) {
+        throw new Error(
+          "Message sent, but the thread is not visible in the message list. Check the portal."
+        );
+      }
+      return match;
+    });
+  }
 
   /** send a contact request to the class teacher */
-  
+  async contactClassTeacher(
+    requestType: string,
+    reason: string
+  ): Promise<void> {
+    return this.runExclusive(async () => {
+      const trimmedReason = reason.trim();
+      if (!trimmedReason) {
+        throw new Error("Reason empty");
+      }
+      const path = "/meldungen/kommunikation/neu";
+      const root = await this.fetchDocument(path);
+      const csrf = this.formCsrf(root, path);
+      const options = root
+        .querySelectorAll('select[name="betreff"] option')
+        .map((option) => normalizeWhitespace(option.textContent));
+      const subject = options.find(
+        (option) => option.toLowerCase() === requestType.trim().toLowerCase()
+      );
+      if (!subject) {
+        throw new Error(
+          `Invalid request type "${requestType}". Allowed: ${options.join(", ")}`
+        );
+      }
+      await this.postMultipart(
+        "/includes/meldungen_dir/kommunikation_db_ins.php",
+        {
+          csrf,
+          betreff: subject,
+          kommentar: trimmedReason,
+        }
+      );
+    });
+  }
 
+    async getSchwarzesBrettFile(id: number): Promise<ElternportalFile> {
+      return this.runExclusive(async () => {
+        const schwarzesBrett = await this.fetchSchwarzesBrett(false);
+        const entry = schwarzesBrett.find((entry) => entry.id === id);
   
+        if (!entry || !entry.link) {
+          throw new Error("File from Schwarzesbrett not found");
+        }
+  
+        const buffer = await this.getFileBuffer(entry.link);
+        return {
+          name: entry.title,
+          buffer,
+        };
+      });
+    }
 
+    async getElternbrief(
+      id: number,
+      validateElternbriefReceipt: boolean = true
+    ): Promise<ElternportalFile> {
+      return this.runExclusive(async () => {
+        const elternbriefe = await this.fetchElternbriefe();
+        const brief = elternbriefe.find((brief) => brief.id === id);
   
+        if (!brief) {
+          throw new Error("Elternbrief not found");
+        }
+        if (!brief.link) {
+          throw new Error("Elternbrief has no file");
+        }
+  
+        const buffer = await this.getFileBuffer(brief.link);
+  
+        if (validateElternbriefReceipt) {
+          await this.validateElternbriefReceipt(brief);
+        }
+  
+        return {
+          name: brief.title,
+          buffer,
+        };
+      });
+    }
 
-  
+    private async validateElternbriefReceipt(elternbrief: Elternbrief) {
+      if (elternbrief.readConfirmationId) {
+        await this.authedRequest({
+          method: "GET",
+          url: `${this.rootUrl}/api/elternbrief_bestaetigen.php?eb=${encodeURIComponent(
+            String(elternbrief.readConfirmationId)
+          )}`,
+        });
+      }
+    }
 
-  
+  private async downloadFileBuffer(link: string): Promise<Buffer> {
+    const url = new URL(link, `${this.rootUrl}/`).toString();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await this.ensureLoggedIn();
+      const response = await this.client.get<ArrayBuffer>(url, {
+        responseType: "arraybuffer",
+      });
+      const buffer = Buffer.from(response.data);
+      const contentType = (
+        response.headers.get("content-type") ?? ""
+      ).toLowerCase();
+      const preview = buffer.subarray(0, 1024).toString("utf8").toLowerCase();
+      const looksLikeHtml =
+        contentType.includes("html") ||
+        preview.includes("<!doctype html") ||
+        preview.includes("<html") ||
+        preview.includes("form-signin");
+      if (looksLikeHtml) {
+        if (attempt === 0) {
+          await this.login();
+          continue;
+        }
+        throw new Error(`${url}: download returned HTML instead of a file`);
+      }
+      return buffer;
+    }
+    throw new Error(`${url}: download failed`);
+  }
 
   private getIdFromTitle(title: string): number {
     let hash = 5381;
@@ -729,389 +1510,13 @@ class ElternPortalApiClient {
     return parse(html).textContent || "";
   }
 
-  async getSchwarzesBrett(includeArchived = false): Promise<SchwarzesBrettBox[]> {
-    return this.runExclusive(() => this.fetchSchwarzesBrett(includeArchived));
-  }
-
-  private async fetchSchwarzesBrett(includeArchived: boolean): Promise<SchwarzesBrettBox[]> {
-    const root = await this.fetchHtmlPage("/aktuelles/schwarzes_brett");
-    const posts: SchwarzesBrettBox[] = [];
-
-    root.querySelectorAll(".container .grid-item").forEach((element) => {
-      const dateStart = element
-        .querySelectorAll(".text-right")
-        .map((el) => el.textContent)
-        .join("")
-        .trim()
-        .replace("eingestellt am ", "")
-        .replace(" 00:00:00", "")
-        .replace(",,", '"');
-      const title = element
-        .querySelectorAll("h4")
-        .map((el) => el.textContent)
-        .join("")
-        .trim()
-        .replace(",,", '"');
-      const content = this.htmlToPlainText(
-        element
-          .querySelectorAll("p:not(.text-right)")
-          .map((el) => el.innerHTML)
-          .join("<br>")
-      );
-      const link = element.querySelector("a")?.getAttribute("href");
-      const id = parseInt(link?.split("repo=")[1].split("&")[0] ?? "0");
-
-      posts.push({
-        id: id == 0 ? this.getIdFromTitle(title) : id,
-        dateStart,
-        dateEnd: null,
-        title,
-        content,
-        archived: false,
-        link,
-      });
-    });
-
-    if (includeArchived) {
-      root.querySelectorAll(".arch .well").forEach((element) => {
-        const link = element.querySelector("a")?.getAttribute("href");
-        const id = parseInt(link?.split("?")[1].split("repo")[0] ?? "0");
-        const title = element
-          .querySelectorAll("h4")
-          .map((el) => el.textContent)
-          .join("")
-          .trim()
-          .replace(",,", '"');
-        const content = element
-          .querySelectorAll(".col-sm-9 p")
-          .map((el) => el.textContent)
-          .join("")
-          .replace(",,", '"');
-        const dates = element
-          .querySelectorAll(".col-md-2 p")
-          .map((el) => el.textContent)
-          .join("")
-          .trim()
-          .split(" - ");
-        const dateStart = dates[0];
-        const dateEnd = dates[1];
-
-        posts.push({
-          id,
-          dateStart,
-          dateEnd,
-          title,
-          content,
-          archived: true,
-          link,
-        });
-      });
-    }
-
-    return posts;
-  
-  }
-
-  async getSchulaufgabenplan(): Promise<Schulaufgabe[]> {
-    return this.runExclusive(async () => {
-      const root = await this.fetchHtmlPage("/service/termine/liste/schulaufgaben");
-        const schulaufgaben: Schulaufgabe[] = [];
-    
-        root.querySelectorAll(".container #asam_content .row .no_padding_md .table2 tbody tr").forEach(
-          (element) => {
-            const cells = element.querySelectorAll("td");
-            const datum = cells[0]?.textContent.trim() ?? "";
-            const titel = cells[2]?.textContent.trim() ?? "";
-    
-            if (titel && datum) {
-              const schaulaufgabe: Schulaufgabe = {
-                id: this.getIdFromTitle(titel),
-                title: titel,
-                date: this.toDate(datum),
-              };
-              schulaufgaben.push(schaulaufgabe);
-            }
-          }
-        );
-        return schulaufgaben;
-      
-    });
-  }
-
-  async getVertretungsplan(): Promise<VertretungsPlan> {
-    return this.runExclusive(async () => {
-      const root = await this.fetchHtmlPage("/service/vertretungsplan");
-    
-        const lastUpdate = root.querySelectorAll('div.main_center div:contains("Stand:")')
-          .map((el) => el.textContent)
-          .join("");
-        const dateTimeMatch = lastUpdate.match(/Stand:\s(\d{2}\.\d{2}\.\d{4})\s(\d{2}:\d{2}:\d{2})/);
-        let jsDate : Date|undefined = undefined;
-        if (dateTimeMatch) {
-          const [_, datePart, timePart] = dateTimeMatch;
-    
-          // Convert to a JavaScript Date object
-          const [day, month, year] = datePart.split('.').map(Number);
-          const [hours, minutes, seconds] = timePart.split(':').map(Number);
-          jsDate = new Date(year, month - 1, day, hours, minutes, seconds);
-        }
-    
-    
-        const vertretungsplan: VertretungsPlan = {
-          lastUpdate: jsDate,
-          substitutions: []
-        };
-    
-        root.querySelectorAll('div.main_center div.list.bold:contains("KW")').forEach((element) => {
-          const datestring = element.textContent;
-    
-          const match = datestring.match(/(\d{2})\.(\d{2})\.(\d{4})/);
-          if (!match || match.length != 4) {
-            return;
-          }
-          const substitutionDate = new Date(+match[3], +match[2] - 1, +match[1]);
-    
-          // find matching table
-          const table = element.nextElementSibling;
-          if (!table || !table.matches("table")) {
-              return;
-          }
-    
-          // row might contain note about 'Keine Vertretungen'
-          if (table.querySelector('tr:nth-child(2) td[align=center]:contains(Keine Vertretungen)')) {
-              return;
-          }
-    
-          table.querySelectorAll('tr:not(.vp_plan_head)').forEach((row) => {
-            const span = row.querySelector("td:nth-child(4) span");
-            const spanText = span?.textContent.trim() ?? "";
-            span?.remove();
-            vertretungsplan.substitutions.push({
-              date: substitutionDate,
-              period: Number.parseInt(
-                row.querySelector("td:nth-child(1)")?.textContent ?? ""
-              ),
-              originalTeacher:
-                row.querySelector("td:nth-child(2)")?.textContent ?? "",
-              substituteTeacher:
-                row.querySelector("td:nth-child(3)")?.textContent ?? "",
-              substituteClass: spanText,
-              originalClass: spanText,
-              room: row.querySelector("td:nth-child(5)")?.textContent ?? "",
-              note: row.querySelector("td:nth-child(6)")?.textContent ?? ""
-            });
-          });
-        });
-        return vertretungsplan;
-      
-    });
-  }
-
-  async getElternbriefe(): Promise<Elternbrief[]> {
-    return this.runExclusive(() => this.fetchElternbriefe());
-  }
-
-  private async fetchElternbriefe(): Promise<Elternbrief[]> {
-    const root = await this.fetchHtmlPage("/aktuelles/elternbriefe");
-    root.querySelectorAll(".hidden-lg").forEach((el) => el.remove());
-
-    const extractPublishDate = (cellText: string): string => {
-      const beforeClasses = cellText.split(/Klasse\/n:/i)[0] ?? cellText;
-      const dateTimes = [
-        ...beforeClasses.matchAll(
-          /(\d{1,2}\.\d{1,2}\.\d{4},\s*\d{1,2}:\d{2})/g
-        ),
-      ];
-      if (dateTimes.length > 0) {
-        const last = dateTimes[dateTimes.length - 1]![1]!;
-        return last.replace(/\s+/g, " ");
-      }
-      const days = [...beforeClasses.matchAll(/(\d{1,2}\.\d{1,2}\.\d{4})/g)];
-      return days[days.length - 1]?.[1] ?? "";
-    };
-
-    const parseElternbriefDetail = (detailEle: HTMLElement) => {
-      const $cell = detailEle.querySelector("td");
-      if (!$cell) {
-        return {
-          readConfirmationId: undefined,
-          title: "",
-          messageText: "",
-          classes: "",
-          date: "",
-          link: "",
-        };
-      }
-      const cellText = $cell.textContent;
-
-      const readConfirmationStringId = $cell
-        .querySelectorAll("a")
-        .map((anchor) => anchor.getAttribute("onclick"))
-        .find((onclick) => onclick?.includes("eb_bestaetigung"))
-        ?.match(/eb_bestaetigung\((\d+)\)/)?.[1];
-      const readConfirmationId = readConfirmationStringId
-        ? parseInt(readConfirmationStringId)
-        : undefined;
-
-      let title = $cell
-        .querySelectorAll("h4")
-        .map((el) => el.textContent)
-        .join("")
-        .trim();
-      if (!title) {
-        const anchorText = $cell.querySelector("a")?.textContent.trim() ?? "";
-        title = anchorText
-          .split(/\(\s*keine Datei/i)[0]!
-          .replace(
-            /\d{1,2}\.\d{1,2}\.\d{4}(?:,\s*\d{1,2}:\d{2})?\s*$/,
-            ""
-          )
-          .trim();
-      }
-      if (!title) {
-        title =
-          cellText
-            .split("\n")
-            .map((line) => line.trim())
-            .find(
-              (line) =>
-                line.length > 0 &&
-                !line.startsWith("Klasse/n:") &&
-                !/^\(\s*keine Datei/i.test(line)
-            ) ?? "";
-      }
-
-      const cellClone = $cell.clone() as HTMLElement;
-      cellClone.querySelectorAll("*").forEach((el) => el.remove());
-      const messageText = cellClone.textContent.trim();
-      const classes = $cell
-        .querySelectorAll("span[style='font-size: 8pt;']")
-        .map((el) => el.textContent)
-        .join("")
-        .replace("Klasse/n: ", "");
-      const link =
-        $cell
-          .querySelectorAll("a[href]")
-          .map((anchor) => anchor.getAttribute("href") ?? "")
-          .find((href) => href.length > 0 && !href.startsWith("javascript:")) ??
-        "";
-
-      return {
-        readConfirmationId,
-        title,
-        messageText,
-        classes,
-        date: extractPublishDate(cellText),
-        link,
-      };
-    };
-
-    const rows = root.querySelectorAll("tr");
-    const briefe: Elternbrief[] = [];
-
-    for (let i = 0; i < rows.length; i++) {
-      const $row = rows[i]!;
-      const idMatch = $row
-        .querySelector("td")
-        ?.textContent.trim()
-        .match(/^#(\d+)$/);
-      if (!idMatch) {
-        continue;
-      }
-
-      const rowCells = $row.querySelectorAll("td");
-      const statusOriginal = rowCells[rowCells.length - 1]?.innerHTML ?? "";
-      let status = "read";
-      if (statusOriginal.includes("noch nicht")) {
-        status = "unread";
-      }
-
-      const detailRow = rows[i + 1];
-      if (!detailRow) {
-        continue;
-      }
-
-      const detail = parseElternbriefDetail(detailRow);
-      briefe.push({
-        id: parseInt(idMatch[1]!, 10),
-        readConfirmationId: detail.readConfirmationId,
-        status,
-        title: detail.title,
-        messageText: detail.messageText,
-        classes: detail.classes,
-        date: detail.date,
-        link: detail.link,
-      });
-      i++;
-    }
-
-    return briefe;
-  
-  }
-
-  async getSchwarzesBrettFile(id: number): Promise<ElternportalFile> {
-    return this.runExclusive(async () => {
-      const schwarzesBrett = await this.fetchSchwarzesBrett(false);
-      const entry = schwarzesBrett.find((entry) => entry.id === id);
-
-      if (!entry || !entry.link) {
-        throw new Error("File from Schwarzesbrett not found");
-      }
-
-      const buffer = await this.getFileBuffer(entry.link);
-      return {
-        name: entry.title,
-        buffer,
-      };
-    });
-  }
-
-  async getElternbrief(
-    id: number,
-    validateElternbriefReceipt: boolean = true
-  ): Promise<ElternportalFile> {
-    return this.runExclusive(async () => {
-      const elternbriefe = await this.fetchElternbriefe();
-      const brief = elternbriefe.find((brief) => brief.id === id);
-
-      if (!brief) {
-        throw new Error("Elternbrief not found");
-      }
-      if (!brief.link) {
-        throw new Error("Elternbrief has no file");
-      }
-
-      const buffer = await this.getFileBuffer(brief.link);
-
-      if (validateElternbriefReceipt) {
-        await this.validateElternbriefReceipt(brief);
-      }
-
-      return {
-        name: brief.title,
-        buffer,
-      };
-    });
-  }
-
-  private async validateElternbriefReceipt(elternbrief: Elternbrief) {
-    if (elternbrief.readConfirmationId) {
-      await this.authedRequest({
-        method: "GET",
-        url: `${this.rootUrl}/api/elternbrief_bestaetigen.php?eb=${encodeURIComponent(
-          String(elternbrief.readConfirmationId)
-        )}`,
-      });
-    }
-  }
-
   private async getFileBuffer(link: string): Promise<Buffer> {
-    const downloadUrl = `https://${this.short}.eltern-portal.org/${link}`;
-    const response = await this.client.get(downloadUrl, {
-      responseType: "arraybuffer",
-    });
-    return Buffer.from(response.data, "binary");
-  }
+      const downloadUrl = `https://${this.short}.eltern-portal.org/${link}`;
+      const response = await this.client.get(downloadUrl, {
+        responseType: "arraybuffer",
+      });
+      return Buffer.from(response.data, "binary");
+    }
 }
 // =========
 export { ElternPortalApiClient, getElternportalClient };
