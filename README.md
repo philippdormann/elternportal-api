@@ -24,7 +24,7 @@ This library provides an easy-to-use interface for interacting with the ElternPo
 ## Installation 💻
 
 ```bash
-pnpm i @philippdormann/elternportal-api
+bun add @philippdormann/elternportal-api
 ```
 
 ## Usage 🚀
