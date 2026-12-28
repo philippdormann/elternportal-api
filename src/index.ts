@@ -213,6 +213,34 @@ function normalizeWhitespace(value: string): string {
   return value.replace(/\s+/g, " ").trim();
 }
 
+const LIST_ITEM_PREFIX_RE = /^[A-Za-zÄÖÜäöü]{0,2}\d{1,3}[A-Za-zÄÖÜäöü]{0,2}\s*:/;
+
+/** Join wrapped lines unless a sentence ends or a list item starts. */
+export function unwrapSoftLineBreaks(text: string): string {
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  const merged: string[] = [];
+
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/[ \t]+/g, " ").trim();
+    if (!line) {
+      merged.push("");
+      continue;
+    }
+    const previous = merged[merged.length - 1];
+    if (
+      previous &&
+      !/[.:!?]$/.test(previous) &&
+      !LIST_ITEM_PREFIX_RE.test(line)
+    ) {
+      merged[merged.length - 1] = `${previous} ${line}`;
+    } else {
+      merged.push(line);
+    }
+  }
+
+  return merged.join("\n");
+}
+
 class FetchClient {
   jar: CookieJar;
   maxRedirects = 5;
@@ -800,7 +828,7 @@ class ElternPortalApiClient {
         if (cells.length < 3) return;
         const date = normalizeWhitespace(cells[0]!.textContent);
         const time = normalizeWhitespace(cells[1]!.textContent);
-        const description = this.textFromHtml(cells[2]!.innerHTML);
+        const description = this.textFromHtml(cells[2]!.innerHTML, false);
         if (!/^\d{2}\.\d{2}\.\d{4}/.test(date) || !description) return;
         events.push({ date, time, description });
       });
@@ -1683,16 +1711,17 @@ class ElternPortalApiClient {
     return new Date(timestamp);
   }
 
-  private textFromHtml(html: string): string {
+  private textFromHtml(html: string, unwrap = true): string {
     const withBreaks = html
       .replace(/<br\s*\/?>/gi, "\n")
       .replace(/<\/(p|div|li|tr|h[1-6])>/gi, "\n");
-    return parse(withBreaks)
+    const text = parse(withBreaks)
       .textContent.replace(/\r\n?/g, "\n")
       .split("\n")
       .map((line) => line.replace(/[ \t]+/g, " ").trim())
       .filter((line) => line.length > 0)
       .join("\n");
+    return unwrap ? unwrapSoftLineBreaks(text) : text;
   }
 
   private htmlToPlainText(html: string): string {

@@ -8,6 +8,7 @@ import {
   getElternportalClient,
   safeFileName,
   saveFile,
+  unwrapSoftLineBreaks,
 } from "../src/index.ts";
 
 type Handler = (url: URL, init?: RequestInit) => Response | Promise<Response>;
@@ -515,6 +516,21 @@ describe("letters and files", () => {
 });
 
 describe("parsers", () => {
+  test("unwraps soft line breaks in text", async () => {
+    expect(
+      unwrapSoftLineBreaks("Lange Zeile\ngeht weiter.\n\nHinweis\n5a: Raum 1\n6b: Raum 2")
+    ).toBe("Lange Zeile geht weiter.\n\nHinweis\n5a: Raum 1\n6b: Raum 2");
+
+    mockFetch(() =>
+      html(`<div id="asam_content">
+        <div class="card"><div class="card-body"><h4>Hinweis</h4><p>Lange Zeile<br>geht weiter</p></div></div>
+      </div>`)
+    );
+    const client = makeClient();
+    const posts = await client.getSchwarzesBrett();
+    expect(posts[0]!.content).toBe("Lange Zeile geht weiter");
+  });
+
   test("parses events and exams with the active class", async () => {
     mockFetch((url) => {
       if (url.pathname === "/service/termine/liste/allgemein") {
