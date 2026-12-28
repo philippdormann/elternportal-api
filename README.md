@@ -19,7 +19,10 @@ This library provides an easy-to-use interface for interacting with the ElternPo
 - **Parent Letters**: Access and download parent letters (Elternbriefe)
 - **Lost and Found**: View items in the lost and found section
 - **Exam Schedules**: Get the dates of upcoming exams
-- **Substitute Plan**: Check for changes of the timetable 
+- **Substitute Plan**: Check for changes of the timetable
+- **Teacher Communication**: Read messages, reply, start new threads, and contact the class teacher
+- **Events**: Read general school events
+- **Files**: Download letters and attachments, confirm letters, save files safely, and extract PDF text
 
 ## Installation 💻
 
@@ -105,6 +108,43 @@ const examSchedule = await client.getSchulaufgabenplan();
 const substitutePlan = await client.getVertretungsplan();
 ```
 
+#### Get events 📅
+
+```typescript
+const events = await client.getEvents();
+```
+
+#### Teacher communication 💬
+
+```typescript
+const messages = await client.getMessages(1);
+const teachers = await client.getTeachers();
+const thread = await client.getMessage(messages.messages[0].threadId, {
+  openUnread: true,
+  includeFiles: true,
+});
+await client.replyToMessage(threadId, "Thank you");
+await client.sendMessage(teacherId, "Subject", "Message text");
+await client.contactClassTeacher("Krankmeldung", "Reason");
+```
+
+Read threads of unread messages only with `openUnread: true`, because opening them marks them as read in the portal.
+
+#### Confirm a letter 📬
+
+```typescript
+const letter = await client.confirmLetter(letterId);
+```
+
+#### Save files safely 💾
+
+```typescript
+import { saveFile, extractPdfText } from "@philippdormann/elternportal-api";
+
+const path = await saveFile("./downloads", letterFile);
+const text = extractPdfText(letterFile.buffer);
+```
+
 ## Types 📝
 
 The library includes TypeScript definitions for various data structures:
@@ -115,3 +155,6 @@ The library includes TypeScript definitions for various data structures:
 - `SchwarzesBrettBox` (Bulletin Board Item)
 - `ElternportalFile`
 - `Vertretungsplan`
+- `Message`, `MessageThread`, `Teacher`
+- `SchoolEvents`
+- `Schulaufgabe`

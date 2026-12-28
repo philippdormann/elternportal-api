@@ -6,7 +6,8 @@
 	"packageManager": "bun@1.5.0",
 	"scripts": {
 		"build": "unbuild",
-		"release": "bun scripts/release.ts"
+		"release": "bun scripts/release.ts",
+		"test": "bun test"
 	},
 	"main": "./dist/index.cjs",
 	"module": "./dist/index.mjs",

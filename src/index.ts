@@ -28,6 +28,7 @@ export type Schulaufgabe = {
   id: number;
   title: string;
   date: Date;
+  class?: string;
 };
 export type Elternbrief = {
   id: number;
@@ -70,11 +71,18 @@ type Vertretung = {
   substituteClass: string;
   room: string;
   note: string;
+  cancelledSubject: string;
+  subject: string;
 };
-
+export type VertretungsDay = {
+  date: Date;
+  week: string;
+  substitutions: Vertretung[];
+};
 type VertretungsPlan = {
-  lastUpdate: Date|undefined,
-  substitutions: Vertretung[]
+  lastUpdate: Date | undefined;
+  substitutions: Vertretung[];
+  days: VertretungsDay[];
 };
 export type Message = {
   teacherId: number;
@@ -112,8 +120,15 @@ export type Teacher = {
   name: string;
   role: string;
 };
-
-
+export type SchoolEvent = {
+  date: string;
+  time: string;
+  description: string;
+};
+export type SchoolEvents = {
+  class?: string;
+  events: SchoolEvent[];
+};
 export type GetMessageOptions = {
   openUnread?: boolean;
   includeFiles?: boolean;
@@ -600,14 +615,42 @@ class ElternPortalApiClient {
   }
 
   /** get array of blackboard items */
-    async getSchwarzesBrett(includeArchived = false): Promise<SchwarzesBrettBox[]> {
-      return this.runExclusive(() => this.fetchSchwarzesBrett(includeArchived));
-    }
+  async getSchwarzesBrett(
+    includeArchived = false
+  ): Promise<SchwarzesBrettBox[]> {
+    return this.runExclusive(() => this.fetchSchwarzesBrett(includeArchived));
+  }
 
-    private async fetchSchwarzesBrett(includeArchived: boolean): Promise<SchwarzesBrettBox[]> {
-      const root = await this.fetchHtmlPage("/aktuelles/schwarzes_brett");
-      const posts: SchwarzesBrettBox[] = [];
-  
+  private async fetchSchwarzesBrett(
+    includeArchived: boolean
+  ): Promise<SchwarzesBrettBox[]> {
+    const root = await this.fetchHtmlPage("/aktuelles/schwarzes_brett");
+    const posts: SchwarzesBrettBox[] = [];
+
+    const cardElements = root.querySelectorAll("#asam_content div.card");
+    if (cardElements.length > 0) {
+      cardElements.forEach((element) => {
+        const body = element.querySelector(".card-body") ?? element;
+        const title = normalizeWhitespace(
+          element.querySelector("h4, h3, strong")?.textContent ?? ""
+        );
+        const link = element.querySelector("a")?.getAttribute("href");
+        const bodyClone = body.clone() as HTMLElement;
+        bodyClone.querySelector("h4, h3, strong")?.remove();
+        const content = this.textFromHtml(bodyClone.innerHTML);
+        const idFromLink = /[?&]repo=(\d+)/.exec(link ?? "")?.[1];
+
+        posts.push({
+          id: idFromLink ? parseInt(idFromLink) : this.getIdFromTitle(title),
+          dateStart: "",
+          dateEnd: null,
+          title,
+          content,
+          archived: false,
+          link,
+        });
+      });
+    } else {
       root.querySelectorAll(".container .grid-item").forEach((element) => {
         const dateStart = element
           .querySelectorAll(".text-right")
@@ -630,8 +673,9 @@ class ElternPortalApiClient {
             .join("<br>")
         );
         const link = element.querySelector("a")?.getAttribute("href");
-        const id = parseInt(link?.split("repo=")[1].split("&")[0] ?? "0");
-  
+        const idMatch = /[?&]repo=(\d+)/.exec(link ?? "");
+        const id = idMatch ? parseInt(idMatch[1]!) : this.getIdFromTitle(title);
+
         posts.push({
           id: id == 0 ? this.getIdFromTitle(title) : id,
           dateStart,
@@ -642,46 +686,47 @@ class ElternPortalApiClient {
           link,
         });
       });
-  
-      if (includeArchived) {
-        root.querySelectorAll(".arch .well").forEach((element) => {
-          const link = element.querySelector("a")?.getAttribute("href");
-          const id = parseInt(link?.split("?")[1].split("repo")[0] ?? "0");
-          const title = element
-            .querySelectorAll("h4")
-            .map((el) => el.textContent)
-            .join("")
-            .trim()
-            .replace(",,", '"');
-          const content = element
-            .querySelectorAll(".col-sm-9 p")
-            .map((el) => el.textContent)
-            .join("")
-            .replace(",,", '"');
-          const dates = element
-            .querySelectorAll(".col-md-2 p")
-            .map((el) => el.textContent)
-            .join("")
-            .trim()
-            .split(" - ");
-          const dateStart = dates[0];
-          const dateEnd = dates[1];
-  
-          posts.push({
-            id,
-            dateStart,
-            dateEnd,
-            title,
-            content,
-            archived: true,
-            link,
-          });
-        });
-      }
-  
-      return posts;
-    
     }
+
+    if (includeArchived) {
+      root.querySelectorAll("div.well").forEach((element) => {
+        const link = element.querySelector("a")?.getAttribute("href");
+        const idMatch = /[?&]repo=(\d+)/.exec(link ?? "");
+        const title = element
+          .querySelectorAll("h4")
+          .map((el) => el.textContent)
+          .join("")
+          .trim()
+          .replace(",,", '"');
+        const content = element
+          .querySelectorAll(".col-sm-9 p, .col-md-10 p")
+          .map((el) => el.textContent)
+          .join("")
+          .replace(",,", '"');
+        const dates = element
+          .querySelectorAll(".col-md-2 p")
+          .map((el) => el.textContent)
+          .join("")
+          .trim()
+          .split(" - ");
+        const dateStart = dates[0];
+        const dateEnd = dates[1] ?? null;
+        const archived = element.closest(".arch") !== null;
+
+        posts.push({
+          id: idMatch ? parseInt(idMatch[1]!) : this.getIdFromTitle(title),
+          dateStart,
+          dateEnd,
+          title,
+          content,
+          archived,
+          link,
+        });
+      });
+    }
+
+    return posts;
+  }
 
   /** get school infos as key value json array */
   async getSchoolInfos(): Promise<SchoolInfo[]> {
@@ -739,33 +784,70 @@ class ElternPortalApiClient {
   }
 
   /** get school events of the whole school */
-  
+  async getEvents(): Promise<SchoolEvents> {
+    return this.runExclusive(async () => {
+      const root = await this.fetchHtmlPage("/service/termine/liste/allgemein");
+      const activeText = root.querySelector("a.active")?.textContent ?? "";
+      const classMatch = /\(([^)]+)\)/.exec(activeText);
+      const events: SchoolEvent[] = [];
 
-    async getSchulaufgabenplan(): Promise<Schulaufgabe[]> {
-      return this.runExclusive(async () => {
-        const root = await this.fetchHtmlPage("/service/termine/liste/schulaufgaben");
-          const schulaufgaben: Schulaufgabe[] = [];
-      
-          root.querySelectorAll(".container #asam_content .row .no_padding_md .table2 tbody tr").forEach(
-            (element) => {
-              const cells = element.querySelectorAll("td");
-              const datum = cells[0]?.textContent.trim() ?? "";
-              const titel = cells[2]?.textContent.trim() ?? "";
-      
-              if (titel && datum) {
-                const schaulaufgabe: Schulaufgabe = {
-                  id: this.getIdFromTitle(titel),
-                  title: titel,
-                  date: this.toDate(datum),
-                };
-                schulaufgaben.push(schaulaufgabe);
-              }
-            }
-          );
-          return schulaufgaben;
-        
+      const rows = new Set<HTMLElement>([
+        ...root.querySelectorAll("#asam_content table.termine-table tr"),
+        ...root.querySelectorAll("#asam_content table.table2 tr"),
+      ]);
+      rows.forEach((row) => {
+        const cells = row.querySelectorAll("td");
+        if (cells.length < 3) return;
+        const date = normalizeWhitespace(cells[0]!.textContent);
+        const time = normalizeWhitespace(cells[1]!.textContent);
+        const description = this.textFromHtml(cells[2]!.innerHTML);
+        if (!/^\d{2}\.\d{2}\.\d{4}/.test(date) || !description) return;
+        events.push({ date, time, description });
       });
-    }
+
+      const result: SchoolEvents = { events };
+      if (classMatch) {
+        result.class = classMatch[1]!.trim();
+      }
+      return result;
+    });
+  }
+
+  async getSchulaufgabenplan(): Promise<Schulaufgabe[]> {
+    return this.runExclusive(async () => {
+      const root = await this.fetchHtmlPage("/service/termine/liste/schulaufgaben");
+      const activeText = root.querySelector("a.active")?.textContent ?? "";
+      const classMatch = /\(([^)]+)\)/.exec(activeText);
+      const schoolClass = classMatch?.[1]?.trim();
+      const schulaufgaben: Schulaufgabe[] = [];
+      const rows = new Set<HTMLElement>([
+        ...root.querySelectorAll(
+          ".container #asam_content .row .no_padding_md .table2 tbody tr"
+        ),
+        ...root.querySelectorAll("#asam_content table.termine-table tr"),
+      ]);
+
+      rows.forEach((element) => {
+        const cells = element.querySelectorAll("td");
+        if (cells.length < 3) return;
+        const datum = normalizeWhitespace(cells[0]?.textContent ?? "");
+        const titel = normalizeWhitespace(cells[2]?.textContent ?? "");
+
+        if (/^\d{2}\.\d{2}\.\d{4}$/.test(datum) && titel) {
+          const schaulaufgabe: Schulaufgabe = {
+            id: this.getIdFromTitle(titel),
+            title: titel,
+            date: this.toDate(datum),
+          };
+          if (schoolClass) {
+            schaulaufgabe.class = schoolClass;
+          }
+          schulaufgaben.push(schaulaufgabe);
+        }
+      });
+      return schulaufgaben;
+    });
+  }
 
   private getFromAndToParams(from = 0, to = 0): [number, number, number] {
     const now = Date.now();
@@ -821,74 +903,91 @@ class ElternPortalApiClient {
   }
 
   /** get substitutions */
-    async getVertretungsplan(): Promise<VertretungsPlan> {
-      return this.runExclusive(async () => {
-        const root = await this.fetchHtmlPage("/service/vertretungsplan");
-      
-          const lastUpdate = root.querySelectorAll('div.main_center div:contains("Stand:")')
-            .map((el) => el.textContent)
-            .join("");
-          const dateTimeMatch = lastUpdate.match(/Stand:\s(\d{2}\.\d{2}\.\d{4})\s(\d{2}:\d{2}:\d{2})/);
-          let jsDate : Date|undefined = undefined;
-          if (dateTimeMatch) {
-            const [_, datePart, timePart] = dateTimeMatch;
-      
-            // Convert to a JavaScript Date object
-            const [day, month, year] = datePart.split('.').map(Number);
-            const [hours, minutes, seconds] = timePart.split(':').map(Number);
-            jsDate = new Date(year, month - 1, day, hours, minutes, seconds);
+  async getVertretungsplan(): Promise<VertretungsPlan> {
+    return this.runExclusive(async () => {
+      const root = await this.fetchHtmlPage("/service/vertretungsplan");
+      const vertretungsplan: VertretungsPlan = {
+        lastUpdate: undefined,
+        substitutions: [],
+        days: [],
+      };
+      let currentDay: VertretungsDay | null = null;
+
+      root.querySelectorAll("div.list, table").forEach((element) => {
+        if (element.tagName.toLowerCase() !== "table") {
+          const label = normalizeWhitespace(element.textContent);
+          const standMatch = /Stand:\s*(.+)/.exec(label);
+          if (standMatch) {
+            const dateTimeMatch = /(\d{2})\.(\d{2})\.(\d{4})\s+(\d{2}):(\d{2}):(\d{2})/.exec(
+              standMatch[1]!
+            );
+            if (dateTimeMatch) {
+              const [, day, month, year, hours, minutes, seconds] = dateTimeMatch;
+              vertretungsplan.lastUpdate = new Date(
+                Number(year),
+                Number(month) - 1,
+                Number(day),
+                Number(hours),
+                Number(minutes),
+                Number(seconds)
+              );
+            }
+            return;
           }
-      
-      
-          const vertretungsplan: VertretungsPlan = {
-            lastUpdate: jsDate,
-            substitutions: []
+          if (hasClass(element, "bold")) {
+            const dateMatch = /(\d{2})\.(\d{2})\.(\d{4})/.exec(label);
+            if (!dateMatch) return;
+            const weekMatch = /KW\s*\d+/.exec(label);
+            currentDay = {
+              date: new Date(
+                Number(dateMatch[3]),
+                Number(dateMatch[2]) - 1,
+                Number(dateMatch[1])
+              ),
+              week: weekMatch ? weekMatch[0] : label,
+              substitutions: [],
+            };
+            vertretungsplan.days.push(currentDay);
+          }
+          return;
+        }
+
+        if (!currentDay) return;
+        const day = currentDay;
+        element.querySelectorAll("tr").forEach((row) => {
+          if (hasClass(row, "vp_plan_head")) return;
+          const cells = row.querySelectorAll("td");
+          if (cells.length < 6) return;
+
+          const subjectCell = cells[3];
+          const strikethrough = subjectCell?.querySelector(
+            'span[style*="line-through"]'
+          );
+          const span = strikethrough ?? subjectCell?.querySelector("span");
+          const spanText = normalizeWhitespace(span?.textContent ?? "");
+          span?.remove();
+          const subject = normalizeWhitespace(subjectCell?.textContent ?? "");
+
+          const substitution: Vertretung = {
+            date: day.date,
+            period: Number.parseInt(normalizeWhitespace(cells[0]?.textContent ?? "")),
+            originalTeacher: normalizeWhitespace(cells[1]?.textContent ?? ""),
+            substituteTeacher: normalizeWhitespace(cells[2]?.textContent ?? ""),
+            substituteClass: spanText,
+            originalClass: spanText,
+            room: normalizeWhitespace(cells[4]?.textContent ?? ""),
+            note: normalizeWhitespace(cells[5]?.textContent ?? ""),
+            cancelledSubject: spanText,
+            subject,
           };
-      
-          root.querySelectorAll('div.main_center div.list.bold:contains("KW")').forEach((element) => {
-            const datestring = element.textContent;
-      
-            const match = datestring.match(/(\d{2})\.(\d{2})\.(\d{4})/);
-            if (!match || match.length != 4) {
-              return;
-            }
-            const substitutionDate = new Date(+match[3], +match[2] - 1, +match[1]);
-      
-            // find matching table
-            const table = element.nextElementSibling;
-            if (!table || !table.matches("table")) {
-                return;
-            }
-      
-            // row might contain note about 'Keine Vertretungen'
-            if (table.querySelector('tr:nth-child(2) td[align=center]:contains(Keine Vertretungen)')) {
-                return;
-            }
-      
-            table.querySelectorAll('tr:not(.vp_plan_head)').forEach((row) => {
-              const span = row.querySelector("td:nth-child(4) span");
-              const spanText = span?.textContent.trim() ?? "";
-              span?.remove();
-              vertretungsplan.substitutions.push({
-                date: substitutionDate,
-                period: Number.parseInt(
-                  row.querySelector("td:nth-child(1)")?.textContent ?? ""
-                ),
-                originalTeacher:
-                  row.querySelector("td:nth-child(2)")?.textContent ?? "",
-                substituteTeacher:
-                  row.querySelector("td:nth-child(3)")?.textContent ?? "",
-                substituteClass: spanText,
-                originalClass: spanText,
-                room: row.querySelector("td:nth-child(5)")?.textContent ?? "",
-                note: row.querySelector("td:nth-child(6)")?.textContent ?? ""
-              });
-            });
-          });
-          return vertretungsplan;
-        
+          vertretungsplan.substitutions.push(substitution);
+          day.substitutions.push(substitution);
+        });
       });
-    }
+
+      return vertretungsplan;
+    });
+  }
 
   /** get lost and found items */
   async getFundsachen(): Promise<string[]> {
