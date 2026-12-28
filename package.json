@@ -32,10 +32,5 @@
 		"@types/jsdom": "^30.0.0",
 		"@types/node": "^26.6.12",
 		"unbuild": "3.6.1"
-	},
-	"pnpm": {
-		"onlyBuiltDependencies": [
-			"esbuild"
-		]
 	}
 }
