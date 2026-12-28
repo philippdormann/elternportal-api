@@ -2,6 +2,13 @@
 
 This library provides an easy-to-use interface for interacting with the ElternPortal system, a platform for school-parent communication in Germany.
 
+> [!IMPORTANT]
+> **This project is unofficial.** It is not made by, affiliated with, or endorsed by art soft and more GmbH, the company behind ElternPortal and InfoPortal.
+>
+> This library connects to ElternPortal and InfoPortal with **internal, undocumented APIs**. These APIs are not official, not supported, and can change at any time without notice. The library can stop working when art soft and more GmbH changes the platform.
+>
+> Use this project at your own risk and follow the terms of use of your school's ElternPortal.
+
 ## Features 🌟
 
 - **Authentication**: Securely log in to the ElternPortal system
