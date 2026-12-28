@@ -13,7 +13,7 @@ importers:
         version: 1.23.0(debug@4.4.0)
       axios-cookiejar-support:
         specifier: 7.0.1
-        version: 7.0.1(axios@1.23.0(debug@4.4.0))(tough-cookie@5.1.2)(undici@7.30.5)
+        version: 7.0.1(axios@1.23.0(debug@4.4.0))(tough-cookie@6.1.1)(undici@7.30.5)
       cheerio:
         specifier: 1.2.0
         version: 1.2.0
@@ -21,8 +21,8 @@ importers:
         specifier: ^26.0.0
         version: 26.0.0
       tough-cookie:
-        specifier: 5.1.2
-        version: 5.1.2
+        specifier: 6.1.1
+        version: 6.1.1
     devDependencies:
       '@types/jsdom':
         specifier: ^21.1.7
@@ -1289,12 +1289,23 @@ packages:
   tldts-core@6.1.84:
     resolution: {integrity: sha512-NaQa1W76W2aCGjXybvnMYzGSM4x8fvG2AN/pla7qxcg0ZHbooOPhA8kctmOZUDfZyhDL27OGNbwAeig8P4p1vg==}
 
+  tldts-core@7.6.10:
+    resolution: {integrity: sha512-vzgx1/xfJPXPeq9CsQn1iWvAAlwRiMuy62EXUNo8Sxgb5T2BHKhSt0uFLmx0OCTIECZS5qwaRz1IdolM4UneRA==}
+
   tldts@6.1.84:
     resolution: {integrity: sha512-aRGIbCIF3teodtUFAYSdQONVmDRy21REM3o6JnqWn5ZkQBJJ4gHxhw6OfwQ+WkSAi3ASamrS4N4nyazWx6uTYg==}
     hasBin: true
 
+  tldts@7.6.10:
+    resolution: {integrity: sha512-wtF8fVtodOhD/V/JmDIE9HrE1y6tTaLWlCQXHiJ3C7dMEMQqd6QPVMnY4zHlYaLwHZ27vrNSMkb2HAGgPobH7Q==}
+    hasBin: true
+
   tough-cookie@5.1.2:
     resolution: {integrity: sha512-FVDYdxtnj0G6Qm/DhNPSb8Ju59ULcup3tuJxkFb5K8Bv2pUXILbf0xZWU8PX8Ov19OXljbUyveOFwRMwkXzO+A==}
+    engines: {node: '>=16'}
+
+  tough-cookie@6.1.1:
+    resolution: {integrity: sha512-rc1lW5ADTz0l5vDXcz/9SU9ud2n5c3eNyDHOaQjf1Qxiu6F4s/DcyCDRsRQ1E2jrgxrS9ig3WhK50nZtuoQ0Dw==}
     engines: {node: '>=16'}
 
   tr46@5.0.0:
@@ -1716,11 +1727,11 @@ snapshots:
       postcss: 8.5.3
       postcss-value-parser: 4.2.0
 
-  axios-cookiejar-support@7.0.1(axios@1.23.0(debug@4.4.0))(tough-cookie@5.1.2)(undici@7.30.5):
+  axios-cookiejar-support@7.0.1(axios@1.23.0(debug@4.4.0))(tough-cookie@6.1.1)(undici@7.30.5):
     dependencies:
       axios: 1.23.0(debug@4.4.0)
-      http-cookie-agent: 9.0.0(tough-cookie@5.1.2)(undici@7.30.5)
-      tough-cookie: 5.1.2
+      http-cookie-agent: 9.0.0(tough-cookie@6.1.1)(undici@7.30.5)
+      tough-cookie: 6.1.1
     transitivePeerDependencies:
       - undici
 
@@ -2091,10 +2102,10 @@ snapshots:
       domutils: 3.2.2
       entities: 7.0.1
 
-  http-cookie-agent@9.0.0(tough-cookie@5.1.2)(undici@7.30.5):
+  http-cookie-agent@9.0.0(tough-cookie@6.1.1)(undici@7.30.5):
     dependencies:
       agent-base: 9.0.1
-      tough-cookie: 5.1.2
+      tough-cookie: 6.1.1
     optionalDependencies:
       undici: 7.30.5
 
@@ -2530,13 +2541,23 @@ snapshots:
 
   tldts-core@6.1.84: {}
 
+  tldts-core@7.6.10: {}
+
   tldts@6.1.84:
     dependencies:
       tldts-core: 6.1.84
 
+  tldts@7.6.10:
+    dependencies:
+      tldts-core: 7.6.10
+
   tough-cookie@5.1.2:
     dependencies:
       tldts: 6.1.84
+
+  tough-cookie@6.1.1:
+    dependencies:
+      tldts: 7.6.10
 
   tr46@5.0.0:
     dependencies:

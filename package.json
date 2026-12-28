@@ -22,7 +22,7 @@
 		"axios-cookiejar-support": "7.0.1",
 		"cheerio": "1.2.0",
 		"jsdom": "^26.0.0",
-		"tough-cookie": "5.1.2"
+		"tough-cookie": "6.1.1"
 	},
 	"files": [
 		"./package.json",
