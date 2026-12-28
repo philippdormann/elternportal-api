@@ -638,8 +638,10 @@ describe("InfoPortal client", () => {
     expect(await client.checkInfoPortalLogin()).toBe(false);
 
     let seenOrigin = "";
+    let seenDays = "";
     mockFetch((url) => {
       seenOrigin = url.origin;
+      seenDays = url.searchParams.get("days") ?? "";
       return html(infoScreenHtml());
     });
     const custom = new InfoPortalApiClient({
@@ -650,6 +652,79 @@ describe("InfoPortal client", () => {
     });
     expect(await custom.checkInfoPortalLogin()).toBe(true);
     expect(seenOrigin).toBe("https://school.example");
+    expect(seenDays).toBe("2");
+  });
+
+  test("filters substitutions and news by fields and dates", async () => {
+    mockFetch(() => html(infoScreenHtml()));
+    const client = new InfoPortalApiClient({ username: "u", password: "p" });
+
+    const classEntries = await client.getInfoPortalSubstitutions({
+      className: "11a",
+    });
+    expect(classEntries.map((entry) => entry.period)).toEqual(["1", "2"]);
+
+    const teacherEntries = await client.getInfoPortalSubstitutions({
+      teacherName: "Kp",
+    });
+    expect(teacherEntries.map((entry) => entry.className)).toEqual([
+      "11a",
+      "11b",
+    ]);
+
+    const infoEntries = await client.getInfoPortalSubstitutions({
+      info: "Entfall",
+    });
+    expect(infoEntries.map((entry) => entry.className)).toEqual(["11a", "11b"]);
+
+    expect(
+      await client.getInfoPortalSubstitutions({ date: "2025-09-22" })
+    ).toHaveLength(5);
+    expect(
+      await client.getInfoPortalSubstitutions({ date: "22.09.2025" })
+    ).toHaveLength(5);
+    expect(
+      await client.getInfoPortalSubstitutions({ date: "2025-09-23" })
+    ).toHaveLength(0);
+    expect(
+      await client.getInfoPortalSubstitutions({
+        startDate: "2025-09-22",
+        endDate: "2025-09-22",
+      })
+    ).toHaveLength(5);
+    expect(
+      await client.getInfoPortalSubstitutions({ startDate: "2025-09-23" })
+    ).toHaveLength(0);
+    await expect(
+      client.getInfoPortalSubstitutions({ date: "not-a-date" })
+    ).rejects.toThrow("Invalid date filter");
+
+    const news = await client.getInfoPortalNews({ date: "2025-09-22" });
+    expect(news).toHaveLength(2);
+    expect(await client.getInfoPortalNews({ date: "2025-09-21" })).toEqual([]);
+    const raw = await client.getInfoPortalRawNews({
+      startDate: new Date(2025, 8, 22),
+      endDate: new Date(2025, 8, 22),
+    });
+    expect(raw).toHaveLength(1);
+  });
+
+  test("returns today's news and raw news", async () => {
+    const now = new Date();
+    const today = `${String(now.getDate()).padStart(2, "0")}.${String(
+      now.getMonth() + 1
+    ).padStart(2, "0")}.${now.getFullYear()}`;
+    mockFetch(() => html(infoScreenHtml(today)));
+    const client = new InfoPortalApiClient({ username: "u", password: "p" });
+
+    expect(await client.getInfoPortalTodayNews()).toHaveLength(2);
+    expect((await client.getInfoPortalTodayRawNews())?.text).toContain(
+      "Erste Meldung"
+    );
+
+    mockFetch(() => html(infoScreenHtml("01.01.2020")));
+    expect(await client.getInfoPortalTodayNews()).toEqual([]);
+    expect(await client.getInfoPortalTodayRawNews()).toBeNull();
   });
 });
 

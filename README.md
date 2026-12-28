@@ -23,6 +23,7 @@ This library provides an easy-to-use interface for interacting with the ElternPo
 - **Teacher Communication**: Read messages, reply, start new threads, and contact the class teacher
 - **Events**: Read general school events
 - **Files**: Download letters and attachments, confirm letters, save files safely, and extract PDF text
+- **InfoPortal**: Read substitutions and news from the InfoPortal info screen with HTTP Basic Auth
 
 ## Installation 💻
 
@@ -164,7 +165,26 @@ const substitutions = await infoPortal.getInfoPortalSubstitutions();
 const news = await infoPortal.getInfoPortalNews();
 const rawNews = await infoPortal.getInfoPortalRawNews();
 const lastUpdate = await infoPortal.getInfoPortalLastUpdated();
+
+// Filter substitutions by class, absent teacher, info, or date range.
+const classPlan = await infoPortal.getInfoPortalSubstitutions({
+  className: "11a",
+  teacherName: "Kp",
+  info: "Entfall",
+  date: "2025-09-22", // Date or YYYY-MM-DD or DD.MM.YYYY
+});
+const rangePlan = await infoPortal.getInfoPortalSubstitutions({
+  startDate: "2025-09-22",
+  endDate: "2025-09-26",
+});
+
+// Filter news by date range, and get today's news.
+const newsForDay = await infoPortal.getInfoPortalNews({ date: "2025-09-22" });
+const todayNews = await infoPortal.getInfoPortalTodayNews();
+const todayRawNews = await infoPortal.getInfoPortalTodayRawNews();
 ```
+
+Text filters (`className`, `teacherName`, `info`) match exactly. The client fetches the page and filters the results locally. The date filters accept a `Date`, `YYYY-MM-DD`, or `DD.MM.YYYY`. `getInfoPortalTodayRawNews()` returns `null` if today has no raw news.
 
 The InfoPortal parser expands combined classes like `11ab` into `11a` and `11b`, inherits the class from the row above when a class cell is empty, splits cells like `Wd (M)` into teacher `Wd` and subject `M`, removes duplicate substitutions, and sorts them by date.
 
@@ -182,3 +202,4 @@ The library includes TypeScript definitions for various data structures:
 - `SchoolEvents`
 - `Schulaufgabe`
 - `InfoPortalSubstitution`, `InfoPortalNews`, `InfoPortalRawNews`
+- `InfoPortalSubstitutionFilters`, `InfoPortalNewsFilters`

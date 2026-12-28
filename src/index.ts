@@ -158,6 +158,17 @@ export type InfoPortalRawNews = {
   date: Date;
   text: string;
 };
+export type InfoPortalDateFilter = {
+  date?: Date | string;
+  startDate?: Date | string;
+  endDate?: Date | string;
+};
+export type InfoPortalSubstitutionFilters = InfoPortalDateFilter & {
+  className?: string;
+  teacherName?: string;
+  info?: string;
+};
+export type InfoPortalNewsFilters = InfoPortalDateFilter;
 type RequestOptions = {
   method?: string;
   url: string;
@@ -284,6 +295,54 @@ function directChildElements(
       candidate.tagName?.toLowerCase() === tagName
     );
   }) as HTMLElement[];
+}
+
+function localDateKey(date: Date): string {
+  if (Number.isNaN(date.getTime())) {
+    throw new Error("Invalid date filter");
+  }
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+function filterDateKey(value: Date | string): string {
+  if (value instanceof Date) {
+    return localDateKey(value);
+  }
+  const trimmed = value.trim();
+  const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
+  const german = /^(\d{1,2})\.(\d{1,2})\.(\d{4})$/.exec(trimmed);
+  if (german) {
+    return `${german[3]}-${german[2]!.padStart(2, "0")}-${german[1]!.padStart(2, "0")}`;
+  }
+  const parsed = new Date(trimmed);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new Error(`Invalid date filter: ${value}`);
+  }
+  return localDateKey(parsed);
+}
+
+function matchesDateFilter(
+  date: Date,
+  filters: InfoPortalDateFilter
+): boolean {
+  const key = localDateKey(date);
+  if (filters.date !== undefined) {
+    return key === filterDateKey(filters.date);
+  }
+  if (
+    filters.startDate !== undefined &&
+    key < filterDateKey(filters.startDate)
+  ) {
+    return false;
+  }
+  if (
+    filters.endDate !== undefined &&
+    key > filterDateKey(filters.endDate)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 /** Join wrapped lines unless a sentence ends or a list item starts. */
@@ -2088,18 +2147,55 @@ class InfoPortalApiClient {
   }
 
   /** get substitutions from the InfoPortal info screen */
-  async getInfoPortalSubstitutions(): Promise<InfoPortalSubstitution[]> {
-    return (await this.loadInfoScreen()).substitutions;
+  async getInfoPortalSubstitutions(
+    filters: InfoPortalSubstitutionFilters = {}
+  ): Promise<InfoPortalSubstitution[]> {
+    const substitutions = (await this.loadInfoScreen()).substitutions;
+    return substitutions.filter((entry) => {
+      if (
+        filters.className !== undefined &&
+        entry.className !== filters.className
+      ) {
+        return false;
+      }
+      if (
+        filters.teacherName !== undefined &&
+        entry.absentTeacher !== filters.teacherName
+      ) {
+        return false;
+      }
+      if (filters.info !== undefined && entry.info !== filters.info) {
+        return false;
+      }
+      return matchesDateFilter(entry.date, filters);
+    });
   }
 
   /** get news messages from the InfoPortal info screen */
-  async getInfoPortalNews(): Promise<InfoPortalNews[]> {
-    return (await this.loadInfoScreen()).news;
+  async getInfoPortalNews(
+    filters: InfoPortalNewsFilters = {}
+  ): Promise<InfoPortalNews[]> {
+    const news = (await this.loadInfoScreen()).news;
+    return news.filter((entry) => matchesDateFilter(entry.date, filters));
   }
 
   /** get raw per-day news text from the InfoPortal info screen */
-  async getInfoPortalRawNews(): Promise<InfoPortalRawNews[]> {
-    return (await this.loadInfoScreen()).rawNews;
+  async getInfoPortalRawNews(
+    filters: InfoPortalNewsFilters = {}
+  ): Promise<InfoPortalRawNews[]> {
+    const rawNews = (await this.loadInfoScreen()).rawNews;
+    return rawNews.filter((entry) => matchesDateFilter(entry.date, filters));
+  }
+
+  /** get today's news messages from the InfoPortal info screen */
+  async getInfoPortalTodayNews(): Promise<InfoPortalNews[]> {
+    return this.getInfoPortalNews({ date: new Date() });
+  }
+
+  /** get today's raw news text from the InfoPortal info screen */
+  async getInfoPortalTodayRawNews(): Promise<InfoPortalRawNews | null> {
+    const entries = await this.getInfoPortalRawNews({ date: new Date() });
+    return entries[0] ?? null;
   }
 
   /** get the last update time shown by InfoPortal */
