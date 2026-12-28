@@ -1,5 +1,7 @@
 import { Buffer } from "node:buffer";
 import { spawnSync } from "node:child_process";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { parse, type HTMLElement } from "node-html-parser";
 import { CookieJar } from "tough-cookie";
 
@@ -27,15 +29,18 @@ export type Schulaufgabe = {
   title: string;
   date: Date;
 };
-type Elternbrief = {
+export type Elternbrief = {
   id: number;
   readConfirmationId: number | undefined;
   status: string;
+  confirmed: boolean;
   title: string;
   messageText: string;
   classes: string;
   date: string;
   link: string;
+  hasFile: boolean;
+  fileName: string;
 };
 type ElternPortalApiClientConfig = {
   short: string;
@@ -144,10 +149,29 @@ class SessionExpiredError extends Error {
 }
 
 /** Make a file name safe for writing to disk. */
-
+export function safeFileName(name: string): string {
+  const cleaned = name
+    .trim()
+    .replace(/\\/g, "/")
+    .split("/")
+    .pop()
+    ?.replace(/[\0-\x1f]/g, "") ?? "";
+  if (!cleaned || cleaned === "." || cleaned === "..") {
+    return "file";
+  }
+  return cleaned;
+}
 
 /** Save a downloaded file with owner-only permissions (0600). */
-
+export async function saveFile(
+  directory: string,
+  file: ElternportalFile
+): Promise<string> {
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const path = join(directory, safeFileName(file.name));
+  await writeFile(path, file.buffer, { mode: 0o600 });
+  return path;
+}
 
 /** Extract text from a PDF with pdftotext. Returns null if that fails. */
 export function extractPdfText(buffer: Buffer): string | null {
@@ -890,150 +914,216 @@ class ElternPortalApiClient {
   }
 
   /** get parents letters */
-    async getElternbriefe(): Promise<Elternbrief[]> {
-      return this.runExclusive(() => this.fetchElternbriefe());
+  async getElternbriefe(): Promise<Elternbrief[]> {
+    return this.runExclusive(() => this.fetchElternbriefe());
+  }
+
+  private async fetchElternbriefe(): Promise<Elternbrief[]> {
+    const root = await this.fetchHtmlPage("/aktuelles/elternbriefe");
+    root.querySelectorAll(".hidden-lg").forEach((el) => el.remove());
+
+    const extractPublishDate = (cellText: string): string => {
+      const beforeClasses = cellText.split(/Klasse\/n:/i)[0] ?? cellText;
+      const dateTimes = [
+        ...beforeClasses.matchAll(
+          /(\d{1,2}\.\d{1,2}\.\d{4},\s*\d{1,2}:\d{2})/g
+        ),
+      ];
+      if (dateTimes.length > 0) {
+        const last = dateTimes[dateTimes.length - 1]![1]!;
+        return last.replace(/\s+/g, " ");
+      }
+      const days = [...beforeClasses.matchAll(/(\d{1,2}\.\d{1,2}\.\d{4})/g)];
+      return days[days.length - 1]?.[1] ?? "";
+    };
+
+    const rows = root.querySelectorAll("tr");
+    const briefe: Elternbrief[] = [];
+
+    for (let i = 0; i < rows.length; i++) {
+      const $row = rows[i]!;
+      const headerCells = $row.querySelectorAll("td");
+      const idMatch = headerCells[0]
+        ?.textContent.trim()
+        .match(/^#(\d+)$/);
+      if (!idMatch) {
+        continue;
+      }
+
+      const headerText = normalizeWhitespace($row.textContent);
+      const confirmed = !/noch nicht/i.test(headerText);
+      const status = confirmed ? "read" : "unread";
+
+      let readConfirmationId: number | undefined;
+      for (const cell of headerCells) {
+        const id = cell.getAttribute("id") ?? "";
+        const match = /^empf_(\d+)$/.exec(id);
+        if (match) {
+          readConfirmationId = parseInt(match[1]!, 10);
+        }
+      }
+
+      const detailRow = rows[i + 1];
+      if (!detailRow) {
+        continue;
+      }
+      const $cell = detailRow.querySelector("td");
+      if (!$cell) {
+        continue;
+      }
+      const cellText = $cell.textContent;
+
+      if (readConfirmationId === undefined) {
+        const onclick = $cell
+          .querySelectorAll("[onclick]")
+          .map((el) => el.getAttribute("onclick") ?? "")
+          .find((value) => value.includes("eb_bestaetigung"));
+        const match = /eb_bestaetigung\((\d+)\)/.exec(onclick ?? "");
+        if (match) {
+          readConfirmationId = parseInt(match[1]!, 10);
+        }
+      }
+
+      let title = $cell
+        .querySelectorAll("h4")
+        .map((el) => el.textContent)
+        .join("")
+        .trim();
+      if (!title) {
+        const anchorText = $cell.querySelector("a")?.textContent.trim() ?? "";
+        title = anchorText
+          .split(/\(\s*keine Datei/i)[0]!
+          .replace(/\d{1,2}\.\d{1,2}\.\d{4}(?:,\s*\d{1,2}:\d{2})?\s*$/, "")
+          .trim();
+      }
+      if (!title) {
+        title =
+          cellText
+            .split("\n")
+            .map((line) => line.trim())
+            .find(
+              (line) =>
+                line.length > 0 &&
+                !line.startsWith("Klasse/n:") &&
+                !/^\(\s*keine Datei/i.test(line)
+            ) ?? "";
+      }
+
+      const paragraphs = $cell.querySelectorAll("p");
+      let messageText: string;
+      if (paragraphs.length > 0) {
+        messageText = paragraphs
+          .map((p) => this.textFromHtml(p.innerHTML))
+          .filter(Boolean)
+          .join("\n")
+          .trim();
+      } else {
+        const cellClone = $cell.clone() as HTMLElement;
+        cellClone
+          .querySelectorAll("a, span, h4, p")
+          .forEach((el) => el.remove());
+        messageText = normalizeWhitespace(cellClone.textContent);
+      }
+
+      let classes = "";
+      const classSpans = $cell
+        .querySelectorAll("span")
+        .filter(
+          (el) =>
+            el.getAttribute("style")?.includes("font-size: 8pt") ||
+            hasClass(el, "small")
+        );
+      for (const span of classSpans) {
+        const value = span.textContent
+          .replace(/\s+/g, " ")
+          .trim()
+          .replace(/^Klasse\/n:\s*/i, "")
+          .trim();
+        if (value) {
+          classes = classes ? `${classes}, ${value}` : value;
+        }
+      }
+      if (!classes) {
+        const match = /Klasse\/n:\s*([^\n]+)/i.exec(cellText);
+        if (match) {
+          classes = match[1]!.trim();
+        }
+      }
+
+      const anchors = $cell
+        .querySelectorAll("a[href]")
+        .map((anchor) => ({
+          element: anchor,
+          href: anchor.getAttribute("href") ?? "",
+        }))
+        .filter(
+          ({ href }) => href.length > 0 && !href.startsWith("javascript:")
+        );
+      const downloadAnchor =
+        anchors.find(({ element }) => hasClass(element, "link_nachrichten")) ??
+        anchors[0];
+      const link = downloadAnchor?.href ?? "";
+      const hasFile = Boolean(link);
+      const fileName = hasFile
+        ? anchors
+            .find(
+              ({ element }) =>
+                hasClass(element, "dynamic-file") &&
+                !hasClass(element, "link_nachrichten")
+            )
+            ?.element.textContent.trim() ?? ""
+        : "";
+
+      briefe.push({
+        id: parseInt(idMatch[1]!, 10),
+        readConfirmationId,
+        status,
+        confirmed,
+        title,
+        messageText,
+        classes,
+        date: extractPublishDate(cellText),
+        link,
+        hasFile,
+        fileName,
+      });
+      i++;
     }
 
-    private async fetchElternbriefe(): Promise<Elternbrief[]> {
-      const root = await this.fetchHtmlPage("/aktuelles/elternbriefe");
-      root.querySelectorAll(".hidden-lg").forEach((el) => el.remove());
-  
-      const extractPublishDate = (cellText: string): string => {
-        const beforeClasses = cellText.split(/Klasse\/n:/i)[0] ?? cellText;
-        const dateTimes = [
-          ...beforeClasses.matchAll(
-            /(\d{1,2}\.\d{1,2}\.\d{4},\s*\d{1,2}:\d{2})/g
-          ),
-        ];
-        if (dateTimes.length > 0) {
-          const last = dateTimes[dateTimes.length - 1]![1]!;
-          return last.replace(/\s+/g, " ");
-        }
-        const days = [...beforeClasses.matchAll(/(\d{1,2}\.\d{1,2}\.\d{4})/g)];
-        return days[days.length - 1]?.[1] ?? "";
-      };
-  
-      const parseElternbriefDetail = (detailEle: HTMLElement) => {
-        const $cell = detailEle.querySelector("td");
-        if (!$cell) {
-          return {
-            readConfirmationId: undefined,
-            title: "",
-            messageText: "",
-            classes: "",
-            date: "",
-            link: "",
-          };
-        }
-        const cellText = $cell.textContent;
-  
-        const readConfirmationStringId = $cell
-          .querySelectorAll("a")
-          .map((anchor) => anchor.getAttribute("onclick"))
-          .find((onclick) => onclick?.includes("eb_bestaetigung"))
-          ?.match(/eb_bestaetigung\((\d+)\)/)?.[1];
-        const readConfirmationId = readConfirmationStringId
-          ? parseInt(readConfirmationStringId)
-          : undefined;
-  
-        let title = $cell
-          .querySelectorAll("h4")
-          .map((el) => el.textContent)
-          .join("")
-          .trim();
-        if (!title) {
-          const anchorText = $cell.querySelector("a")?.textContent.trim() ?? "";
-          title = anchorText
-            .split(/\(\s*keine Datei/i)[0]!
-            .replace(
-              /\d{1,2}\.\d{1,2}\.\d{4}(?:,\s*\d{1,2}:\d{2})?\s*$/,
-              ""
-            )
-            .trim();
-        }
-        if (!title) {
-          title =
-            cellText
-              .split("\n")
-              .map((line) => line.trim())
-              .find(
-                (line) =>
-                  line.length > 0 &&
-                  !line.startsWith("Klasse/n:") &&
-                  !/^\(\s*keine Datei/i.test(line)
-              ) ?? "";
-        }
-  
-        const cellClone = $cell.clone() as HTMLElement;
-        cellClone.querySelectorAll("*").forEach((el) => el.remove());
-        const messageText = cellClone.textContent.trim();
-        const classes = $cell
-          .querySelectorAll("span[style='font-size: 8pt;']")
-          .map((el) => el.textContent)
-          .join("")
-          .replace("Klasse/n: ", "");
-        const link =
-          $cell
-            .querySelectorAll("a[href]")
-            .map((anchor) => anchor.getAttribute("href") ?? "")
-            .find((href) => href.length > 0 && !href.startsWith("javascript:")) ??
-          "";
-  
-        return {
-          readConfirmationId,
-          title,
-          messageText,
-          classes,
-          date: extractPublishDate(cellText),
-          link,
-        };
-      };
-  
-      const rows = root.querySelectorAll("tr");
-      const briefe: Elternbrief[] = [];
-  
-      for (let i = 0; i < rows.length; i++) {
-        const $row = rows[i]!;
-        const idMatch = $row
-          .querySelector("td")
-          ?.textContent.trim()
-          .match(/^#(\d+)$/);
-        if (!idMatch) {
-          continue;
-        }
-  
-        const rowCells = $row.querySelectorAll("td");
-        const statusOriginal = rowCells[rowCells.length - 1]?.innerHTML ?? "";
-        let status = "read";
-        if (statusOriginal.includes("noch nicht")) {
-          status = "unread";
-        }
-  
-        const detailRow = rows[i + 1];
-        if (!detailRow) {
-          continue;
-        }
-  
-        const detail = parseElternbriefDetail(detailRow);
-        briefe.push({
-          id: parseInt(idMatch[1]!, 10),
-          readConfirmationId: detail.readConfirmationId,
-          status,
-          title: detail.title,
-          messageText: detail.messageText,
-          classes: detail.classes,
-          date: detail.date,
-          link: detail.link,
-        });
-        i++;
-      }
-  
-      return briefe;
-    
-    }
+    return briefe;
+  }
 
   /** confirm the receipt of a parent letter and return its new state */
-  
+  async confirmLetter(id: number): Promise<Elternbrief> {
+    return this.runExclusive(async () => {
+      const briefe = await this.fetchElternbriefe();
+      const brief = briefe.find((entry) => entry.id === id);
+      if (!brief) {
+        throw new Error("Elternbrief not found");
+      }
+      if (brief.confirmed) {
+        return brief;
+      }
+      if (brief.readConfirmationId === undefined) {
+        throw new Error(`Elternbrief #${id}: confirmation ID missing`);
+      }
+      await this.authedRequest({
+        method: "GET",
+        url: `${this.rootUrl}/api/elternbrief_bestaetigen.php?eb=${encodeURIComponent(
+          String(brief.readConfirmationId)
+        )}`,
+      });
+      const refreshed = await this.fetchElternbriefe();
+      const updated = refreshed.find((entry) => entry.id === id);
+      if (!updated) {
+        throw new Error("Elternbrief not found after confirmation");
+      }
+      if (!updated.confirmed) {
+        throw new Error(`Elternbrief #${id}: portal still shows it unconfirmed`);
+      }
+      return updated;
+    });
+  }
 
   /** list teacher message threads */
   async getMessages(page = 1): Promise<MessagesPage> {
@@ -1391,61 +1481,61 @@ class ElternPortalApiClient {
     });
   }
 
-    async getSchwarzesBrettFile(id: number): Promise<ElternportalFile> {
-      return this.runExclusive(async () => {
-        const schwarzesBrett = await this.fetchSchwarzesBrett(false);
-        const entry = schwarzesBrett.find((entry) => entry.id === id);
-  
-        if (!entry || !entry.link) {
-          throw new Error("File from Schwarzesbrett not found");
-        }
-  
-        const buffer = await this.getFileBuffer(entry.link);
-        return {
-          name: entry.title,
-          buffer,
-        };
-      });
-    }
+  async getSchwarzesBrettFile(id: number): Promise<ElternportalFile> {
+    return this.runExclusive(async () => {
+      const schwarzesBrett = await this.fetchSchwarzesBrett(false);
+      const entry = schwarzesBrett.find((entry) => entry.id === id);
 
-    async getElternbrief(
-      id: number,
-      validateElternbriefReceipt: boolean = true
-    ): Promise<ElternportalFile> {
-      return this.runExclusive(async () => {
-        const elternbriefe = await this.fetchElternbriefe();
-        const brief = elternbriefe.find((brief) => brief.id === id);
-  
-        if (!brief) {
-          throw new Error("Elternbrief not found");
-        }
-        if (!brief.link) {
-          throw new Error("Elternbrief has no file");
-        }
-  
-        const buffer = await this.getFileBuffer(brief.link);
-  
-        if (validateElternbriefReceipt) {
-          await this.validateElternbriefReceipt(brief);
-        }
-  
-        return {
-          name: brief.title,
-          buffer,
-        };
-      });
-    }
-
-    private async validateElternbriefReceipt(elternbrief: Elternbrief) {
-      if (elternbrief.readConfirmationId) {
-        await this.authedRequest({
-          method: "GET",
-          url: `${this.rootUrl}/api/elternbrief_bestaetigen.php?eb=${encodeURIComponent(
-            String(elternbrief.readConfirmationId)
-          )}`,
-        });
+      if (!entry || !entry.link) {
+        throw new Error("File from Schwarzesbrett not found");
       }
+
+      const buffer = await this.downloadFileBuffer(entry.link);
+      return {
+        name: safeFileName(entry.title),
+        buffer,
+      };
+    });
+  }
+
+  async getElternbrief(
+    id: number,
+    validateElternbriefReceipt: boolean = true
+  ): Promise<ElternportalFile> {
+    return this.runExclusive(async () => {
+      const elternbriefe = await this.fetchElternbriefe();
+      const brief = elternbriefe.find((brief) => brief.id === id);
+
+      if (!brief) {
+        throw new Error("Elternbrief not found");
+      }
+      if (!brief.link) {
+        throw new Error("Elternbrief has no file");
+      }
+
+      const buffer = await this.downloadFileBuffer(brief.link);
+
+      if (validateElternbriefReceipt) {
+        await this.validateElternbriefReceipt(brief);
+      }
+
+      return {
+        name: safeFileName(brief.fileName || brief.title),
+        buffer,
+      };
+    });
+  }
+
+  private async validateElternbriefReceipt(elternbrief: Elternbrief) {
+    if (elternbrief.readConfirmationId !== undefined) {
+      await this.authedRequest({
+        method: "GET",
+        url: `${this.rootUrl}/api/elternbrief_bestaetigen.php?eb=${encodeURIComponent(
+          String(elternbrief.readConfirmationId)
+        )}`,
+      });
     }
+  }
 
   private async downloadFileBuffer(link: string): Promise<Buffer> {
     const url = new URL(link, `${this.rootUrl}/`).toString();
@@ -1509,14 +1599,6 @@ class ElternPortalApiClient {
   private htmlToPlainText(html: string): string {
     return parse(html).textContent || "";
   }
-
-  private async getFileBuffer(link: string): Promise<Buffer> {
-      const downloadUrl = `https://${this.short}.eltern-portal.org/${link}`;
-      const response = await this.client.get(downloadUrl, {
-        responseType: "arraybuffer",
-      });
-      return Buffer.from(response.data, "binary");
-    }
 }
 // =========
 export { ElternPortalApiClient, getElternportalClient };
