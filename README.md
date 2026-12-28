@@ -145,6 +145,29 @@ const path = await saveFile("./downloads", letterFile);
 const text = extractPdfText(letterFile.buffer);
 ```
 
+### InfoPortal Client 🔔
+
+InfoPortal is a separate system from ElternPortal. It uses HTTP Basic Auth and the InfoPortal info screen.
+
+```typescript
+import { getInfoPortalClient } from "@philippdormann/elternportal-api";
+
+const infoPortal = await getInfoPortalClient({
+  username: "your_username",
+  password: "your_password",
+  // Optional:
+  // baseUrl: "https://schule-infoportal.de",
+  // days: 4,
+});
+
+const substitutions = await infoPortal.getInfoPortalSubstitutions();
+const news = await infoPortal.getInfoPortalNews();
+const rawNews = await infoPortal.getInfoPortalRawNews();
+const lastUpdate = await infoPortal.getInfoPortalLastUpdated();
+```
+
+The InfoPortal parser expands combined classes like `11ab` into `11a` and `11b`, inherits the class from the row above when a class cell is empty, splits cells like `Wd (M)` into teacher `Wd` and subject `M`, removes duplicate substitutions, and sorts them by date.
+
 ## Types 📝
 
 The library includes TypeScript definitions for various data structures:
@@ -158,3 +181,4 @@ The library includes TypeScript definitions for various data structures:
 - `Message`, `MessageThread`, `Teacher`
 - `SchoolEvents`
 - `Schulaufgabe`
+- `InfoPortalSubstitution`, `InfoPortalNews`, `InfoPortalRawNews`

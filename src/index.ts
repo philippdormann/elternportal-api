@@ -134,6 +134,30 @@ export type GetMessageOptions = {
   includeFiles?: boolean;
   includeText?: boolean;
 };
+export type InfoPortalClientConfig = {
+  username: string;
+  password: string;
+  baseUrl?: string;
+  days?: number;
+};
+export type InfoPortalSubstitution = {
+  className: string;
+  date: Date;
+  period: string;
+  absentTeacher: string;
+  substituteTeacher: string;
+  subject: string;
+  room: string;
+  info: string;
+};
+export type InfoPortalNews = {
+  date: Date;
+  message: string;
+};
+export type InfoPortalRawNews = {
+  date: Date;
+  text: string;
+};
 type RequestOptions = {
   method?: string;
   url: string;
@@ -160,6 +184,16 @@ type ParsedMessageThread = {
 class SessionExpiredError extends Error {
   constructor() {
     super("Session expired");
+  }
+}
+
+class HttpStatusError extends Error {
+  status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "HttpStatusError";
+    this.status = status;
   }
 }
 
@@ -214,6 +248,43 @@ function normalizeWhitespace(value: string): string {
 }
 
 const LIST_ITEM_PREFIX_RE = /^[A-Za-zÄÖÜäöü]{0,2}\d{1,3}[A-Za-zÄÖÜäöü]{0,2}\s*:/;
+const INFO_SUB_TEACHER_RE = /^(?:-\s*)?(.*?)\s*\(([\wÄÖÜäöüß-]+)\)$/u;
+
+function expandClassNames(className: string): string[] {
+  const value = className.trim();
+  if (!value) return [];
+  const match = /^(\d+)([A-Za-zÄÖÜäöüß]+)$/.exec(value);
+  if (!match) return [value];
+  return [...match[2]!].map((letter) => `${match[1]}${letter}`);
+}
+
+function parseTeacherAndSubject(raw: string): {
+  substituteTeacher: string;
+  subject: string;
+} {
+  const value = raw.trim();
+  const match = INFO_SUB_TEACHER_RE.exec(value);
+  if (!match) {
+    return { substituteTeacher: "", subject: value };
+  }
+  return {
+    substituteTeacher: match[1]!.trim(),
+    subject: match[2]!.trim() || value,
+  };
+}
+
+function directChildElements(
+  element: HTMLElement,
+  tagName: string
+): HTMLElement[] {
+  return element.childNodes.filter((node) => {
+    const candidate = node as HTMLElement;
+    return (
+      candidate.nodeType === 1 &&
+      candidate.tagName?.toLowerCase() === tagName
+    );
+  }) as HTMLElement[];
+}
 
 /** Join wrapped lines unless a sentence ends or a list item starts. */
 export function unwrapSoftLineBreaks(text: string): string {
@@ -339,7 +410,8 @@ class FetchClient {
           if (response.body) {
             await response.body.cancel().catch(() => {});
           }
-          throw new Error(
+          throw new HttpStatusError(
+            response.status,
             `Request failed with status ${response.status} for ${method} ${currentUrl}`
           );
         }
@@ -1744,4 +1816,301 @@ class ElternPortalApiClient {
   }
 }
 // =========
-export { ElternPortalApiClient, getElternportalClient };
+/** gives you a new InfoPortalApiClient instance after checking the login */
+async function getInfoPortalClient(
+  config: InfoPortalClientConfig
+): Promise<InfoPortalApiClient> {
+  const client = new InfoPortalApiClient(config);
+  const loggedIn = await client.checkInfoPortalLogin();
+  if (!loggedIn) {
+    throw new Error("InfoPortal login failed, check credentials");
+  }
+  return client;
+}
+
+class InfoPortalApiClient {
+  client: FetchClient;
+  username: string;
+  password: string;
+  baseUrl: string;
+  days: number;
+
+  constructor(config: InfoPortalClientConfig) {
+    this.username = config.username;
+    this.password = config.password;
+    this.baseUrl = (config.baseUrl ?? "https://schule-infoportal.de").replace(
+      /\/+$/,
+      ""
+    );
+    this.days = config.days ?? 4;
+    this.client = new FetchClient(new CookieJar());
+  }
+
+  private get authHeaders(): Record<string, string> {
+    const token = Buffer.from(`${this.username}:${this.password}`).toString(
+      "base64"
+    );
+    return { Authorization: `Basic ${token}` };
+  }
+
+  private async requestInfoScreen(): Promise<string> {
+    try {
+      const response = await this.client.get<string>(
+        `${this.baseUrl}/infoscreen/`,
+        {
+          headers: this.authHeaders,
+          params: {
+            type: "student",
+            days: this.days,
+            future: 0,
+            news: 1,
+            ticker: "anfang",
+            absent: "",
+            absent2: 1,
+          },
+        }
+      );
+      return String(response.data);
+    } catch (error) {
+      if (error instanceof HttpStatusError && error.status === 401) {
+        throw new Error("InfoPortal login failed, check credentials");
+      }
+      throw error;
+    }
+  }
+
+  /** check if the InfoPortal credentials are valid */
+  async checkInfoPortalLogin(): Promise<boolean> {
+    try {
+      await this.requestInfoScreen();
+      return true;
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        error.message === "InfoPortal login failed, check credentials"
+      ) {
+        return false;
+      }
+      throw error;
+    }
+  }
+
+  private parseGermanDate(value: string): Date | null {
+    const match = /^(\d{1,2})\.(\d{1,2})\.(\d{4})$/.exec(value.trim());
+    if (!match) return null;
+    return new Date(Number(match[3]), Number(match[2]) - 1, Number(match[1]));
+  }
+
+  private parseSubstitutionTable(table: HTMLElement): InfoPortalSubstitution[] {
+    const container =
+      table.querySelector("div.container.daily_table") ??
+      (hasClass(table, "daily_table") ? table : null);
+    if (!container) return [];
+
+    const header =
+      container.querySelector(".daily_date_hdl.week_odd") ??
+      container.querySelector(".daily_date_hdl.week_even") ??
+      container.querySelector(".daily_date_hdl");
+    if (!header) return [];
+
+    const dateMatch = /(\d{1,2})\.(\d{1,2})\.(\d{4})/.exec(header.textContent);
+    if (!dateMatch) return [];
+    const date = new Date(
+      Number(dateMatch[3]),
+      Number(dateMatch[2]) - 1,
+      Number(dateMatch[1])
+    );
+
+    const dataTable = container.querySelector("table");
+    if (!dataTable) return [];
+
+    const substitutions: InfoPortalSubstitution[] = [];
+    let previousClass = "";
+    for (const row of dataTable.querySelectorAll("tr").slice(1)) {
+      const cells = directChildElements(row, "td").map((cell) =>
+        normalizeWhitespace(cell.textContent)
+      );
+      if (cells.length !== 6) continue;
+
+      let className = cells[0]!;
+      if (!className && previousClass) {
+        className = previousClass;
+      }
+      if (cells[0]) {
+        previousClass = cells[0];
+      }
+      if (!className) continue;
+
+      const { substituteTeacher, subject } = parseTeacherAndSubject(cells[3]!);
+      for (const expandedClass of expandClassNames(className)) {
+        substitutions.push({
+          className: expandedClass,
+          date,
+          period: cells[1]!,
+          absentTeacher: cells[2]!,
+          substituteTeacher,
+          subject,
+          room: cells[4]!,
+          info: cells[5]!,
+        });
+      }
+    }
+
+    return substitutions;
+  }
+
+  private parseNewsTable(newsTable: HTMLElement): {
+    news: InfoPortalNews[];
+    rawNews: InfoPortalRawNews[];
+  } {
+    const news: InfoPortalNews[] = [];
+    const rawByDate = new Map<
+      string,
+      { date: Date; lines: string[] }
+    >();
+
+    for (const block of newsTable.querySelectorAll(
+      "div.news.bb_border.bb_bg_weiss"
+    )) {
+      const dateElement = block.querySelector("p.news_headline_2");
+      if (!dateElement) continue;
+      const date = this.parseGermanDate(
+        normalizeWhitespace(dateElement.textContent)
+      );
+      if (!date) continue;
+
+      const textElement = block.querySelector("span.news_text");
+      if (!textElement) continue;
+
+      const withBreaks = textElement.innerHTML.replace(/<br\s*\/?>/gi, "\n");
+      const text = parse(withBreaks).textContent.replace(/\r\n?/g, "\n");
+      const trimmed = text.split("\n").map((line) => line.trim());
+      while (trimmed.length > 0 && !trimmed[0]) trimmed.shift();
+      while (trimmed.length > 0 && !trimmed[trimmed.length - 1]) trimmed.pop();
+      const lines = trimmed.filter(
+        (line) => !line || line.replaceAll("*", "") !== ""
+      );
+
+      let current: string[] = [];
+      const flush = (): void => {
+        if (current.length === 0) return;
+        const message = unwrapSoftLineBreaks(current.join("\n")).trim();
+        if (message) {
+          news.push({ date, message });
+        }
+        current = [];
+      };
+      for (const line of lines) {
+        if (line) {
+          current.push(line);
+        } else {
+          flush();
+        }
+      }
+      flush();
+
+      const key = `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
+      const entry = rawByDate.get(key);
+      if (entry) {
+        entry.lines.push(...lines);
+      } else {
+        rawByDate.set(key, { date, lines: [...lines] });
+      }
+    }
+
+    const rawNews = [...rawByDate.values()].map(({ date, lines }) => ({
+      date,
+      text: lines.join("\n").trim(),
+    }));
+    return { news, rawNews };
+  }
+
+  private parseInfoScreen(htmlText: string): {
+    substitutions: InfoPortalSubstitution[];
+    news: InfoPortalNews[];
+    rawNews: InfoPortalRawNews[];
+    lastUpdate: Date | null;
+  } {
+    const root = parse(htmlText);
+    const mainTable = root.querySelector("table.main-table");
+    if (!mainTable) {
+      throw new Error("InfoPortal: main-table missing, portal layout changed?");
+    }
+    const mainRow = mainTable.querySelector("tr");
+    if (!mainRow) {
+      throw new Error("InfoPortal: main-table row missing");
+    }
+    const tableCells = directChildElements(mainRow, "td");
+    if (tableCells.length === 0) {
+      throw new Error("InfoPortal: main-table has no cells");
+    }
+
+    const substitutionTables = tableCells.slice(0, -1);
+    const newsTable = tableCells[tableCells.length - 1]!;
+    const substitutions: InfoPortalSubstitution[] = [];
+    const seen = new Set<string>();
+    for (const table of substitutionTables) {
+      for (const entry of this.parseSubstitutionTable(table)) {
+        const key = JSON.stringify(entry);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        substitutions.push(entry);
+      }
+    }
+    substitutions.sort((a, b) => a.date.getTime() - b.date.getTime());
+
+    const { news, rawNews } = this.parseNewsTable(newsTable);
+
+    const copyright = root.querySelector("div.copyright")?.textContent ?? "";
+    const updateMatch =
+      /Letzte Aktualisierung:\s*(\d{1,2})\.(\d{1,2})\.(\d{4})\s+(\d{1,2}):(\d{2}):(\d{2})/.exec(
+        copyright
+      );
+    const lastUpdate = updateMatch
+      ? new Date(
+          Number(updateMatch[3]),
+          Number(updateMatch[2]) - 1,
+          Number(updateMatch[1]),
+          Number(updateMatch[4]),
+          Number(updateMatch[5]),
+          Number(updateMatch[6])
+        )
+      : null;
+
+    return { substitutions, news, rawNews, lastUpdate };
+  }
+
+  private async loadInfoScreen(): Promise<
+    ReturnType<InfoPortalApiClient["parseInfoScreen"]>
+  > {
+    const htmlText = await this.requestInfoScreen();
+    return this.parseInfoScreen(htmlText);
+  }
+
+  /** get substitutions from the InfoPortal info screen */
+  async getInfoPortalSubstitutions(): Promise<InfoPortalSubstitution[]> {
+    return (await this.loadInfoScreen()).substitutions;
+  }
+
+  /** get news messages from the InfoPortal info screen */
+  async getInfoPortalNews(): Promise<InfoPortalNews[]> {
+    return (await this.loadInfoScreen()).news;
+  }
+
+  /** get raw per-day news text from the InfoPortal info screen */
+  async getInfoPortalRawNews(): Promise<InfoPortalRawNews[]> {
+    return (await this.loadInfoScreen()).rawNews;
+  }
+
+  /** get the last update time shown by InfoPortal */
+  async getInfoPortalLastUpdated(): Promise<Date | null> {
+    return (await this.loadInfoScreen()).lastUpdate;
+  }
+}
+// =========
+export {
+  ElternPortalApiClient,
+  getElternportalClient,
+  InfoPortalApiClient,
+  getInfoPortalClient,
+};

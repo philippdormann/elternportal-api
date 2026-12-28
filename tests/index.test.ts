@@ -6,6 +6,8 @@ import {
   ElternPortalApiClient,
   extractPdfText,
   getElternportalClient,
+  getInfoPortalClient,
+  InfoPortalApiClient,
   safeFileName,
   saveFile,
   unwrapSoftLineBreaks,
@@ -512,6 +514,142 @@ describe("letters and files", () => {
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
+  });
+});
+
+describe("InfoPortal client", () => {
+  const infoScreenHtml = (
+    newsDate = "22.09.2025",
+    lastUpdate = "22.09.2025 07:45:12"
+  ) => `
+    <div class="copyright">Letzte Aktualisierung: ${lastUpdate}</div>
+    <table class="main-table"><tr>
+      <td>
+        <div class="container daily_table">
+          <div class="daily_date_hdl week_odd">Mo., 22.09.2025 - KW 39</div>
+          <table>
+            <tr><th>Klasse</th><th>Std.</th><th>Betrifft</th><th>Vertretung</th><th>Raum</th><th>Info</th></tr>
+            <tr><td>11ab</td><td>1</td><td>Kp</td><td>Wd (M)</td><td>A101</td><td>Vertretung</td></tr>
+            <tr><td></td><td>2</td><td>Ro</td><td>- (WR)</td><td>A102</td><td>Entfall</td></tr>
+            <tr><td>Q12</td><td>3</td><td>Sm</td><td>---</td><td>B201</td><td>Raumänderung</td></tr>
+            <tr><td>11a</td><td>1</td><td>Kp</td><td>Wd (M)</td><td>A101</td><td>Vertretung</td></tr>
+          </table>
+        </div>
+      </td>
+      <td>
+        <div class="news bb_border bb_bg_weiss">
+          <p class="news_headline_2">${newsDate}</p>
+          <span class="news_text">Erste Meldung<br>mit Umbruch.<br><br>Hinweis<br>5a: Raum 1<br>6b: Raum 2<br><br>***</span>
+        </div>
+      </td>
+    </tr></table>
+  `;
+
+  test("checks Basic Auth and parses substitutions, news, and last update", async () => {
+    const expectedAuth = `Basic ${Buffer.from("u:p").toString("base64")}`;
+    let lastUrl: URL | undefined;
+    let lastAuth: string | null = null;
+
+    mockFetch((url, init) => {
+      lastUrl = url;
+      lastAuth = new Headers(init?.headers).get("authorization");
+      if (lastAuth !== expectedAuth) {
+        return new Response("unauthorized", { status: 401 });
+      }
+      return html(infoScreenHtml());
+    });
+
+    const client = await getInfoPortalClient({ username: "u", password: "p" });
+    expect(lastAuth).toBe(expectedAuth);
+    expect(lastUrl?.origin).toBe("https://schule-infoportal.de");
+    expect(lastUrl?.pathname).toBe("/infoscreen/");
+    expect(lastUrl?.searchParams.get("type")).toBe("student");
+    expect(lastUrl?.searchParams.get("days")).toBe("4");
+    expect(lastUrl?.searchParams.get("future")).toBe("0");
+    expect(lastUrl?.searchParams.get("news")).toBe("1");
+    expect(lastUrl?.searchParams.get("ticker")).toBe("anfang");
+    expect(lastUrl?.searchParams.get("absent")).toBe("");
+    expect(lastUrl?.searchParams.get("absent2")).toBe("1");
+
+    const substitutions = await client.getInfoPortalSubstitutions();
+    expect(substitutions).toHaveLength(5);
+    expect(substitutions[0]).toMatchObject({
+      className: "11a",
+      period: "1",
+      absentTeacher: "Kp",
+      substituteTeacher: "Wd",
+      subject: "M",
+      room: "A101",
+      info: "Vertretung",
+    });
+    expect(substitutions[0]!.date.getFullYear()).toBe(2025);
+    expect(substitutions[0]!.date.getMonth()).toBe(8);
+    expect(substitutions[0]!.date.getDate()).toBe(22);
+    expect(substitutions.map((entry) => entry.className)).toEqual([
+      "11a",
+      "11b",
+      "11a",
+      "11b",
+      "Q12",
+    ]);
+    expect(substitutions[2]).toMatchObject({
+      period: "2",
+      absentTeacher: "Ro",
+      substituteTeacher: "",
+      subject: "WR",
+      room: "A102",
+      info: "Entfall",
+    });
+    expect(substitutions[4]).toMatchObject({
+      className: "Q12",
+      substituteTeacher: "",
+      subject: "---",
+    });
+
+    expect(await client.getInfoPortalNews()).toEqual([
+      { date: expect.any(Date), message: "Erste Meldung mit Umbruch." },
+      {
+        date: expect.any(Date),
+        message: "Hinweis\n5a: Raum 1\n6b: Raum 2",
+      },
+    ]);
+    expect(await client.getInfoPortalRawNews()).toEqual([
+      {
+        date: expect.any(Date),
+        text: "Erste Meldung\nmit Umbruch.\n\nHinweis\n5a: Raum 1\n6b: Raum 2",
+      },
+    ]);
+
+    const lastUpdate = await client.getInfoPortalLastUpdated();
+    expect(lastUpdate?.getFullYear()).toBe(2025);
+    expect(lastUpdate?.getMonth()).toBe(8);
+    expect(lastUpdate?.getDate()).toBe(22);
+    expect(lastUpdate?.getHours()).toBe(7);
+    expect(lastUpdate?.getMinutes()).toBe(45);
+  });
+
+  test("rejects invalid credentials and supports a custom base URL", async () => {
+    mockFetch(() => new Response("unauthorized", { status: 401 }));
+    await expect(
+      getInfoPortalClient({ username: "u", password: "bad" })
+    ).rejects.toThrow("InfoPortal login failed");
+
+    const client = new InfoPortalApiClient({ username: "u", password: "p" });
+    expect(await client.checkInfoPortalLogin()).toBe(false);
+
+    let seenOrigin = "";
+    mockFetch((url) => {
+      seenOrigin = url.origin;
+      return html(infoScreenHtml());
+    });
+    const custom = new InfoPortalApiClient({
+      username: "u",
+      password: "p",
+      baseUrl: "https://school.example/",
+      days: 2,
+    });
+    expect(await custom.checkInfoPortalLogin()).toBe(true);
+    expect(seenOrigin).toBe("https://school.example");
   });
 });
 
