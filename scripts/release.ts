@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
-import { cancel, confirm, intro, isCancel, log, note, outro, select } from "@clack/prompts";
+import { cancel, confirm, intro, isCancel, log, note, outro, select, text } from "@clack/prompts";
 
 type Bump = "patch" | "minor" | "major";
 
@@ -33,6 +33,22 @@ function bumpVersion(version: string, bump: Bump): string {
 	if (bump === "major") return `${major + 1}.0.0`;
 	if (bump === "minor") return `${major}.${minor + 1}.0`;
 	return `${major}.${minor}.${patch + 1}`;
+}
+
+function parseVersion(version: string): [number, number, number] | null {
+	const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
+	if (!match) return null;
+	return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function compareVersions(a: string, b: string): number {
+	const left = parseVersion(a);
+	const right = parseVersion(b);
+	if (!left || !right) return 0;
+	for (let i = 0; i < 3; i++) {
+		if (left[i] !== right[i]) return left[i] - right[i];
+	}
+	return 0;
 }
 
 function readJson(path: string) {
@@ -74,6 +90,7 @@ const bump = await select({
 		{ value: "patch", label: "patch", hint: bumpVersion(currentVersion, "patch") },
 		{ value: "minor", label: "minor", hint: bumpVersion(currentVersion, "minor") },
 		{ value: "major", label: "major", hint: bumpVersion(currentVersion, "major") },
+		{ value: "custom", label: "custom", hint: "enter an explicit version" },
 	],
 });
 if (isCancel(bump)) {
@@ -81,7 +98,25 @@ if (isCancel(bump)) {
 	process.exit(0);
 }
 
-const nextVersion = bumpVersion(currentVersion, bump as Bump);
+let nextVersion: string;
+if (bump === "custom") {
+	const entered = await text({
+		message: `Enter the explicit version (current: ${currentVersion})`,
+		placeholder: currentVersion,
+		validate(value) {
+			const version = value?.trim() ?? "";
+			if (!parseVersion(version)) return "Use a plain semver version, for example 3.0.0.";
+			if (compareVersions(version, currentVersion) <= 0) return `Version must be greater than ${currentVersion}.`;
+		},
+	});
+	if (isCancel(entered)) {
+		cancel("Release cancelled.");
+		process.exit(0);
+	}
+	nextVersion = entered.trim();
+} else {
+	nextVersion = bumpVersion(currentVersion, bump as Bump);
+}
 
 if (run("git", ["rev-parse", "-q", "--verify", `refs/tags/${nextVersion}`], { capture: true }).status === 0) {
 	fail(`Tag ${nextVersion} already exists.`);
